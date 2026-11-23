@@ -4,17 +4,20 @@
   "version": "0.1.0",
   "identifier": "com.administrator.walissh-client",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "walissh-client",
-        "width": 800,
-        "height": 600
+        "title": "WaliSSH — SSH 工作台",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1100,
+        "minHeight": 700,
+        "decorations": false
       }
     ],
     "security": {

@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+/.vscode/extensions.json
+
+# Local UI verification artifacts
+.ui-evidence/

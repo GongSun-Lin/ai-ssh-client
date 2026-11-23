@@ -1,7 +1,110 @@
-# Tauri + React + Typescript
+# WaliSSH
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+一个 VS Code 风格的 SSH 工作台，基于 **Tauri 2 + React 19 + TypeScript + Vite + Zustand** 构建。
 
-## Recommended IDE Setup
+主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。当前版本聚焦界面与交互设计，SSH 会话、SFTP 传输、终端命令和 AI 回复均为本地模拟。
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+## 界面结构
+
+### 顶部标题栏
+
+- 折叠 / 展开左侧面板
+- 添加 SSH 连接
+- 当前连接信息与快速连接菜单（分组、状态、编辑、删除、添加）
+- 终端 / AI 助手面板开关
+- 设置入口与桌面窗口控制
+
+### 左侧面板
+
+- **新建目录**：在远程文件树中创建文件夹
+- **SFTP 传输**：展开传输队列，支持上传 / 下载的任务演示与进度
+- **设置**：打开设置弹窗
+- 远程文件树：分组展开、文件选择、路径面包屑、SFTP 状态
+- 三个面板（左侧、终端、AI）可独立显示 / 隐藏；面板之间有拖拽条，支持鼠标拖拽和方向键调整宽度
+
+### 中间区域
+
+- 多会话终端标签、快速连接、连接 / 断开 / 重连
+- 命令历史、清屏、自动滚动、服务器信息条
+- 演示命令：`help`、`ls`、`cd`、`pwd`、`whoami`、`hostname`、`uname`、`uptime`、`date`、`df`、`free`、`ps`、`systemctl`、`docker ps`、`tail`、`journalctl`、`cat`、`echo`、`ping`、`exit`
+- 字体族和字号来自设置，实时生效
+
+### 右侧 AI 面板
+
+- AI 消息居左、用户消息居右
+- 底部输入框：发送、智能体选择、新建对话
+- 历史对话、建议问题、Markdown / 代码块与复制
+- 当前服务器上下文标签
+- 顶部展示当前大模型提供商与模型名称
+- 宽度可拖拽（320–620px）
+
+## 主题与设置
+
+### `themeStore`
+
+`src/stores/themeStore.ts` 是唯一的界面颜色来源，定义了 4 套主题：
+
+| 主题 | 标签 | 风格 |
+| --- | --- | --- |
+| `dark` | VS Code Dark | 经典 VS Code 深色主题 |
+| `light` | 浅色 | 明亮的浅色主题 |
+| `midnight` | GitHub Dark | GitHub 风格深色主题 |
+| `forest` | 森林 | 绿色调的护眼主题 |
+
+每套主题包含 UI 颜色令牌和独立的终端颜色令牌（背景、正文、提示符、路径、成功 / 错误等）。切换主题时，`applyTheme()` 会把 CSS 变量写入 `documentElement`，终端、代码块、AI 对话、文件树和弹窗全部同步变化。主题选择持久化在 `localStorage`（`walissh.theme.v1`）。
+
+`src/App.css` 中不再硬编码颜色值，只使用 `var(--…)` 与基于主题变量的 `color-mix()`。
+
+### 设置弹窗
+
+- **大模型**：Anthropic Claude / OpenAI / DeepSeek / 自定义模型；每个提供商可独立保存 API 密钥、Base URL、模型名称
+- **外观**：4 套主题卡片，点击即时切换，带预览缩略图
+- **终端**：字体族与字号（11–20px），实时预览
+- **关于**：版本、技术栈、当前主题 / 模型、快捷键与演示说明
+
+设置持久化在 `localStorage`（`walissh.settings.v1`）。
+
+## 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Ctrl + B` | 显示 / 隐藏左侧面板 |
+| `Ctrl + J` | 显示 / 隐藏终端 |
+| `Ctrl + Alt + B` | 显示 / 隐藏 AI 面板 |
+| `Ctrl + ,` | 打开设置 |
+| `Ctrl + Shift + N` | 新建 AI 对话 |
+| `Ctrl + 反引号` | 聚焦终端输入 |
+| `Enter` | 执行命令 / 发送消息 |
+| `Shift + Enter` | 输入框换行 |
+| `Ctrl + L` | 清空当前终端 |
+
+## 运行
+
+```bash
+npm install
+npm run dev        # 浏览器开发：http://localhost:1420
+npm run tauri-dev  # Tauri 桌面窗口
+npm run build      # TypeScript 检查 + 生产构建
+```
+
+## 目录
+
+```text
+src/
+  components/        # Header、WorkspaceSidebar、Terminal、Chat、Settings、弹窗等
+  hooks/             # localStorage 状态、弹窗焦点管理
+  lib/               # 终端命令模拟、AI 演示回复、工具函数
+  stores/            # themeStore（颜色系统）、settingsStore（模型/终端设置）
+  data.ts            # 示例服务器、文件树、智能体、初始会话
+  types.ts           # 领域类型
+  App.tsx            # 工作区状态编排
+  App.css            # 基于主题变量的全部样式
+src-tauri/           # Tauri 2 外壳与窗口配置
+```
+
+## 说明
+
+- 这是一份**界面演示版本**：不会发起真实 SSH / SFTP 连接，也不会调用真实大模型接口；终端输出、传输进度和 AI 回复均在本地模拟。
+- 演示用的密码和 API 密钥会以明文保存在浏览器 `localStorage` 中。接入真实产品时请改用系统钥匙串 / 凭据管理器，并将 SSH、SFTP 与模型调用下沉到后端。
+- 接入真实 SSH 时，建议在 Tauri Rust 侧使用 `russh` / `ssh2` 管理连接与 PTY，再由前端订阅输出流；终端组件可替换为 xterm.js。
+- 服务器强调色属于用户配置数据，不属于主题色系统；界面主题色全部来自 `themeStore`。
