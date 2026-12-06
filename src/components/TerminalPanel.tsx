@@ -268,11 +268,10 @@ export function TerminalPanel({
               <span className="status-dot" aria-hidden="true" />
               {statusText(activeSession.status)}
             </span>
-            {connected && <span className="terminal-meta-item">18 ms</span>}
             <span className="terminal-meta-item">
-              {server.authType === "key" ? "Ed25519" : "密码"}
+              {server.authType === "key" ? "私钥认证" : "密码认证"}
             </span>
-            <span className="terminal-demo-chip">演示会话</span>
+            <span className="terminal-demo-chip">后端 SSH</span>
           </div>
         </div>
       ) : (
@@ -297,7 +296,7 @@ export function TerminalPanel({
               <SquareTerminal size={26} strokeWidth={1.5} />
             </span>
             <h2>还没有打开的 SSH 会话</h2>
-            <p>从顶部连接菜单选择服务器，或使用下面的快捷入口。命令会在本地模拟执行。</p>
+            <p>从顶部连接菜单选择服务器，或使用下面的快捷入口，连接将由后端建立。</p>
             {servers.length > 0 && (
               <div className="terminal-quick-list">
                 {servers.slice(0, 3).map((item) => (
@@ -367,7 +366,7 @@ export function TerminalPanel({
                   className="terminal-input"
                   type="text"
                   value={input}
-                  placeholder="输入命令，help 查看帮助"
+                  placeholder="命令执行接口暂未接入，可输入 exit 断开连接"
                   aria-label="终端命令输入"
                   autoComplete="off"
                   spellCheck={false}

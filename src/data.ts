@@ -5,11 +5,8 @@ import type {
   Conversation,
   FileNode,
   ServerConfig,
-  TerminalLine,
-  TerminalSession,
 } from "./types";
 import { uid } from "./lib/utils";
-import { homeDir, simulateCommand } from "./lib/terminal";
 
 export const AGENTS: AgentInfo[] = [
   {
@@ -46,69 +43,6 @@ export const ACCENT_COLORS = [
 ];
 
 export const SERVER_GROUPS = ["生产环境", "预发布", "开发环境", "边缘节点"];
-
-export const SEED_SERVERS: ServerConfig[] = [
-  {
-    id: "srv_prod_web_01",
-    name: "prod-web-01",
-    group: "生产环境",
-    host: "10.24.8.11",
-    port: 22,
-    username: "deploy",
-    authType: "key",
-    password: "",
-    privateKeyPath: "~/.ssh/id_ed25519",
-    color: "#4ec9b0",
-  },
-  {
-    id: "srv_prod_db_01",
-    name: "prod-db-01",
-    group: "生产环境",
-    host: "10.24.8.21",
-    port: 22,
-    username: "dba",
-    authType: "password",
-    password: "demo-db-pass",
-    privateKeyPath: "",
-    color: "#d7ba7d",
-  },
-  {
-    id: "srv_staging_api",
-    name: "staging-api",
-    group: "预发布",
-    host: "10.24.16.32",
-    port: 2222,
-    username: "deploy",
-    authType: "key",
-    password: "",
-    privateKeyPath: "~/.ssh/staging_ed25519",
-    color: "#569cd6",
-  },
-  {
-    id: "srv_dev_sandbox",
-    name: "dev-sandbox",
-    group: "开发环境",
-    host: "192.168.56.10",
-    port: 22,
-    username: "dev",
-    authType: "password",
-    password: "demo-dev-pass",
-    privateKeyPath: "",
-    color: "#c586c0",
-  },
-  {
-    id: "srv_edge_hk_01",
-    name: "edge-hk-01",
-    group: "边缘节点",
-    host: "47.243.18.42",
-    port: 22022,
-    username: "ubuntu",
-    authType: "key",
-    password: "",
-    privateKeyPath: "~/.ssh/edge_hk",
-    color: "#ce9178",
-  },
-];
 
 function greetingContent(agentId: AgentId, server?: ServerConfig): string {
   const agent = getAgent(agentId);
@@ -195,14 +129,6 @@ export function createSeedConversation(server?: ServerConfig): Conversation {
   };
 }
 
-function toLines(command: string, server: ServerConfig, cwd: string): TerminalLine[] {
-  const result = simulateCommand(command, server, cwd);
-  return [
-    { id: uid("line"), kind: "command", text: command, cwd },
-    ...result.lines.map((line) => ({ id: uid("line"), kind: line.kind, text: line.text })),
-  ];
-}
-
 export function buildFileTree(server?: ServerConfig): FileNode[] {
   const rootName = server?.name ?? "workspace";
   return [
@@ -284,40 +210,4 @@ export function buildFileTree(server?: ServerConfig): FileNode[] {
       size: "1.8 KB",
     },
   ];
-}
-
-export function createDemoSession(server: ServerConfig): TerminalSession {
-  const cwd = homeDir(server);
-  const startedAt = Date.now() - 11 * 60 * 1000;
-  const welcome: TerminalLine[] = [
-    {
-      id: uid("line"),
-      kind: "system",
-      text: `已通过 SSH 建立到 ${server.name} 的演示连接（${server.username}@${server.host}:${server.port}）。`,
-    },
-    {
-      id: uid("line"),
-      kind: "success",
-      text: "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)",
-    },
-    {
-      id: uid("line"),
-      kind: "system",
-      text: "Last login: Mon Nov 23 09:12:44 2026 from 10.24.0.8",
-    },
-    {
-      id: uid("line"),
-      kind: "system",
-      text: "提示：这是界面预览，命令在本地模拟执行，不会发起真实网络连接。",
-    },
-    ...toLines("df -h", server, cwd),
-  ];
-  return {
-    id: uid("term"),
-    serverId: server.id,
-    status: "connected",
-    cwd,
-    startedAt,
-    lines: welcome,
-  };
 }

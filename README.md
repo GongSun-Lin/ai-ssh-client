@@ -2,7 +2,7 @@
 
 一个 VS Code 风格的 SSH 工作台，基于 **Tauri 2 + React 19 + TypeScript + Vite + Zustand** 构建。
 
-主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。当前版本聚焦界面与交互设计，SSH 会话、SFTP 传输、终端命令和 AI 回复均为本地模拟。
+主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。SSH 连接配置的增删改查与连接/断开已对接 `walissh-server`（后端 JSch 建立真实连接）；SFTP 传输、终端命令执行和 AI 回复仍为本地模拟。
 
 ## 界面结构
 
@@ -80,12 +80,28 @@
 
 ## 运行
 
+先启动后端 `walissh-server`（开发环境默认 `http://localhost:8101`），再启动客户端：
+
 ```bash
 npm install
 npm run dev        # 浏览器开发：http://localhost:1420
 npm run tauri-dev  # Tauri 桌面窗口
 npm run build      # TypeScript 检查 + 生产构建
 ```
+
+后端地址可通过 `VITE_API_BASE_URL` 覆盖，默认值为 `http://localhost:8101`。
+
+### SSH 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/v1/ssh/list` | 查询连接列表 |
+| `GET` | `/v1/ssh/{connectionId}` | 查询单个连接 |
+| `POST` | `/v1/ssh/create` | 创建连接 |
+| `POST` | `/v1/ssh/update` | 更新连接 |
+| `DELETE` | `/v1/ssh/{connectionId}` | 删除连接 |
+| `POST` | `/v1/ssh/{connectionId}/connect` | 建立 SSH 连接 |
+| `POST` | `/v1/ssh/{connectionId}/disconnect` | 断开 SSH 连接 |
 
 ## 目录
 
@@ -104,7 +120,7 @@ src-tauri/           # Tauri 2 外壳与窗口配置
 
 ## 说明
 
-- 这是一份**界面演示版本**：不会发起真实 SSH / SFTP 连接，也不会调用真实大模型接口；终端输出、传输进度和 AI 回复均在本地模拟。
-- 演示用的密码和 API 密钥会以明文保存在浏览器 `localStorage` 中。接入真实产品时请改用系统钥匙串 / 凭据管理器，并将 SSH、SFTP 与模型调用下沉到后端。
-- 接入真实 SSH 时，建议在 Tauri Rust 侧使用 `russh` / `ssh2` 管理连接与 PTY，再由前端订阅输出流；终端组件可替换为 xterm.js。
+- SSH 连接配置（创建 / 更新 / 删除 / 查询）和连接 / 断开已通过 `walissh-server` 的 `/v1/ssh/**` 接口与后端 JSch 会话对接；SFTP 传输、终端命令执行和 AI 回复仍为本地模拟。
+- 密码 / 私钥由后端接收并加密存储，前端不会从接口回读凭据；编辑时密码或私钥留空表示沿用原值。服务器分组和强调色暂存于浏览器 `localStorage`。
+- 大模型 API 密钥仍明文保存在浏览器 `localStorage` 中，接入真实产品时请改用系统钥匙串 / 凭据管理器。
 - 服务器强调色属于用户配置数据，不属于主题色系统；界面主题色全部来自 `themeStore`。

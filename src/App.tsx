@@ -16,14 +16,17 @@ import { ChatPanel } from "./components/ChatPanel";
 import { StatusBar } from "./components/StatusBar";
 import { ToastStack } from "./components/ToastStack";
 import { usePersistentState } from "./hooks/usePersistentState";
-import {
-  SEED_SERVERS,
-  createConversation,
-  createDemoSession,
-  createSeedConversation,
-} from "./data";
+import { createConversation, createSeedConversation } from "./data";
 import { buildAssistantReply } from "./lib/ai";
-import { homeDir, simulateCommand } from "./lib/terminal";
+import { homeDir } from "./lib/terminal";
+import {
+  errorMessage,
+  forgetServerMeta,
+  rememberServerMeta,
+  sshApi,
+  toPayload,
+  toServerConfig,
+} from "./lib/ssh";
 import { clamp, uid } from "./lib/utils";
 import { applyTheme, getTheme, useThemeStore } from "./stores/themeStore";
 import { getProvider, useSettingsStore } from "./stores/settingsStore";
@@ -49,33 +52,29 @@ function connectionBanner(server: ServerConfig): TerminalLine[] {
     {
       id: uid("line"),
       kind: "success",
-      text: "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)",
+      text: `SSH 连接已建立：${server.username}@${server.host}:${server.port}`,
     },
     {
       id: uid("line"),
       kind: "system",
-      text: `Last login: ${new Date().toLocaleString("zh-CN", { hour12: false })} from 10.24.0.8`,
+      text: "会话由后端 JSch 维护，可随时断开或重新连接。",
     },
     {
       id: uid("line"),
       kind: "system",
-      text: `演示连接已建立：${server.username}@${server.host}:${server.port}，命令在本地模拟执行。`,
+      text: "提示：后端暂未提供命令执行接口，终端当前仅用于展示连接状态。",
     },
   ];
 }
 
 function App() {
-  const [servers, setServers] = usePersistentState<ServerConfig[]>("walissh.servers.v1", SEED_SERVERS);
+  const [servers, setServers] = useState<ServerConfig[]>([]);
   const [conversations, setConversations] = usePersistentState<Conversation[]>(
     "walissh.conversations.v1",
-    () => [createSeedConversation(servers[0])],
+    () => [createSeedConversation()],
   );
-  const [sessions, setSessions] = useState<TerminalSession[]>(() =>
-    servers[0] ? [createDemoSession(servers[0])] : [],
-  );
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(
-    () => sessions[0]?.id ?? null,
-  );
+  const [sessions, setSessions] = useState<TerminalSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeConversationId, setActiveConversationId] = useState<string>(
     () => conversations[0]?.id ?? "",
   );
@@ -104,13 +103,8 @@ function App() {
   const terminalFont = useSettingsStore((state) => state.terminalFont);
   const terminalFontSize = useSettingsStore((state) => state.terminalFontSize);
 
-  const sessionsRef = useRef(sessions);
-  const timersRef = useRef<number[]>([]);
   const replyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    sessionsRef.current = sessions;
-  }, [sessions]);
+  const serversLoadStartedRef = useRef(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -118,7 +112,6 @@ function App() {
 
   useEffect(() => {
     return () => {
-      timersRef.current.forEach((timer) => window.clearTimeout(timer));
       if (replyTimerRef.current) window.clearTimeout(replyTimerRef.current);
     };
   }, []);
@@ -168,6 +161,15 @@ function App() {
       setToasts((current) => current.filter((toast) => toast.id !== id));
     }, 3600);
   };
+
+  useEffect(() => {
+    if (serversLoadStartedRef.current) return;
+    serversLoadStartedRef.current = true;
+    sshApi
+      .list()
+      .then((list) => setServers(list.map(toServerConfig)))
+      .catch((error) => addToast(errorMessage(error), "error"));
+  }, []);
 
   const openSettings = (tab: SettingsTab = "provider") => {
     setSettingsTab(tab);
@@ -260,13 +262,50 @@ function App() {
       .catch(() => addToast("复制失败，请手动选择文本", "error"));
   };
 
-  const scheduleConnection = (sessionId: string, server: ServerConfig) => {
-    const timer = window.setTimeout(() => {
-      const current = sessionsRef.current.find((session) => session.id === sessionId);
-      if (!current || current.status !== "connecting") return;
+  const connectToServer = async (server: ServerConfig) => {
+    setTerminalVisible(true);
+    const existing = sessions.find((session) => session.serverId === server.id);
+
+    if (existing?.status === "connected" || existing?.status === "connecting") {
+      setActiveSessionId(existing.id);
+      return;
+    }
+
+    const connectLine: TerminalLine = {
+      id: uid("line"),
+      kind: "system",
+      text: `正在通过后端建立 SSH 连接 ${server.username}@${server.host}:${server.port} …`,
+    };
+
+    let sessionId: string;
+    if (existing) {
+      sessionId = existing.id;
       setSessions((previous) =>
         previous.map((session) =>
-          session.id === sessionId && session.status === "connecting"
+          session.id === sessionId
+            ? { ...session, status: "connecting", lines: [...session.lines, connectLine] }
+            : session,
+        ),
+      );
+    } else {
+      sessionId = uid("term");
+      const session: TerminalSession = {
+        id: sessionId,
+        serverId: server.id,
+        status: "connecting",
+        cwd: homeDir(server),
+        startedAt: Date.now(),
+        lines: [connectLine],
+      };
+      setSessions((current) => [...current, session]);
+    }
+    setActiveSessionId(sessionId);
+
+    try {
+      await sshApi.connect(server.id);
+      setSessions((previous) =>
+        previous.map((session) =>
+          session.id === sessionId
             ? {
                 ...session,
                 status: "connected",
@@ -276,65 +315,37 @@ function App() {
         ),
       );
       addToast(`已连接到 ${server.name}`, "success");
-    }, 900);
-    timersRef.current.push(timer);
-  };
-
-  const connectToServer = (server: ServerConfig) => {
-    setTerminalVisible(true);
-    const existing = sessions.find((session) => session.serverId === server.id);
-
-    if (existing) {
-      setActiveSessionId(existing.id);
-      if (existing.status === "connecting") return;
-      if (existing.status === "disconnected" || existing.status === "error") {
-        setSessions((previous) =>
-          previous.map((session) =>
-            session.id === existing.id
-              ? {
-                  ...session,
-                  status: "connecting",
-                  lines: [
-                    ...session.lines,
-                    {
-                      id: uid("line"),
-                      kind: "system",
-                      text: `正在重新连接 ${server.username}@${server.host}:${server.port} …`,
-                    },
-                  ],
-                }
-              : session,
-          ),
-        );
-        scheduleConnection(existing.id, server);
-        addToast(`正在重新连接 ${server.name}`, "info");
-      }
-      return;
+    } catch (error) {
+      const message = errorMessage(error);
+      setSessions((previous) =>
+        previous.map((session) =>
+          session.id === sessionId
+            ? {
+                ...session,
+                status: "error",
+                lines: [
+                  ...session.lines,
+                  { id: uid("line"), kind: "error", text: `连接失败：${message}` },
+                ],
+              }
+            : session,
+        ),
+      );
+      addToast(`连接 ${server.name} 失败：${message}`, "error");
     }
-
-    const session: TerminalSession = {
-      id: uid("term"),
-      serverId: server.id,
-      status: "connecting",
-      cwd: homeDir(server),
-      startedAt: Date.now(),
-      lines: [
-        {
-          id: uid("line"),
-          kind: "system",
-          text: `正在解析主机并连接 ${server.username}@${server.host}:${server.port} …`,
-        },
-      ],
-    };
-    setSessions((current) => [...current, session]);
-    setActiveSessionId(session.id);
-    scheduleConnection(session.id, server);
   };
 
-  const disconnectSession = (sessionId: string) => {
+  const disconnectSession = async (sessionId: string) => {
     const target = sessions.find((session) => session.id === sessionId);
     if (!target) return;
     const owner = servers.find((server) => server.id === target.serverId);
+
+    try {
+      await sshApi.disconnect(target.serverId);
+    } catch (error) {
+      addToast(`断开连接失败：${errorMessage(error)}`, "error");
+    }
+
     setSessions((current) =>
       current.map((session) =>
         session.id === sessionId && session.status !== "disconnected"
@@ -359,6 +370,11 @@ function App() {
   };
 
   const closeSession = (sessionId: string) => {
+    const target = sessions.find((session) => session.id === sessionId);
+    if (target && (target.status === "connected" || target.status === "connecting")) {
+      // 关闭标签页时同步释放后端 SSH 会话，失败不影响界面。
+      void sshApi.disconnect(target.serverId).catch(() => undefined);
+    }
     const remaining = sessions.filter((session) => session.id !== sessionId);
     setSessions(remaining);
     if (activeSessionId === sessionId) {
@@ -376,57 +392,82 @@ function App() {
     const command = raw.trim();
     if (!command) return;
     const session = sessions.find((item) => item.id === sessionId);
-    const owner = session ? servers.find((server) => server.id === session.serverId) : undefined;
-    if (!session || !owner || session.status !== "connected") return;
+    if (!session || session.status !== "connected") return;
 
     if (command === "clear" || command === "cls") {
       clearSession(sessionId);
       return;
     }
+    if (command === "exit" || command === "logout") {
+      void disconnectSession(sessionId);
+      return;
+    }
 
-    const result = simulateCommand(command, owner, session.cwd);
     const commandLine: TerminalLine = {
       id: uid("line"),
       kind: "command",
       text: command,
       cwd: session.cwd,
     };
-    const output: TerminalLine[] = result.lines.map((line) => ({
-      id: uid("line"),
-      kind: line.kind,
-      text: line.text,
-    }));
-
     setSessions((current) =>
       current.map((item) =>
         item.id === sessionId
           ? {
               ...item,
-              cwd: result.cwd,
-              status: result.close ? "disconnected" : item.status,
-              lines: [...item.lines, commandLine, ...output],
+              lines: [
+                ...item.lines,
+                commandLine,
+                {
+                  id: uid("line"),
+                  kind: "system",
+                  text: "后端暂未提供命令执行接口，当前仅验证 SSH 连接状态。",
+                },
+              ],
             }
           : item,
       ),
     );
-
-    if (result.close) addToast(`已断开 ${owner.name}`, "info");
   };
 
-  const saveServer = (server: ServerConfig) => {
-    if (serverDialog?.mode === "edit") {
-      setServers((current) => current.map((item) => (item.id === server.id ? server : item)));
-      addToast(`已更新 ${server.name}`, "success");
-    } else {
-      setServers((current) => [...current, server]);
-      addToast(`已添加 ${server.name}，可从连接菜单连接`, "success");
-    }
+  const saveServer = async (server: ServerConfig) => {
+    const isEdit = serverDialog?.mode === "edit";
+    const dto = isEdit
+      ? await sshApi.update({ ...toPayload(server), connectionId: server.id })
+      : await sshApi.create(toPayload(server));
+
+    rememberServerMeta(dto.connectionId, { group: server.group, color: server.color });
+    const saved = toServerConfig(dto);
+
+    setServers((current) =>
+      isEdit
+        ? current.map((item) => (item.id === saved.id ? saved : item))
+        : [...current, saved],
+    );
     setServerDialog(null);
+    addToast(isEdit ? `已更新 ${saved.name}` : `已添加 ${saved.name}`, "success");
   };
 
-  const confirmDelete = () => {
+  const confirmDelete = async () => {
     if (!deleteTarget) return;
     const target = deleteTarget;
+    const targetSession = sessions.find((session) => session.serverId === target.id);
+
+    if (targetSession && targetSession.status !== "disconnected") {
+      try {
+        await sshApi.disconnect(target.id);
+      } catch {
+        // 删除前尽量释放会话，失败不阻塞删除。
+      }
+    }
+
+    try {
+      await sshApi.remove(target.id);
+    } catch (error) {
+      addToast(`删除失败：${errorMessage(error)}`, "error");
+      return;
+    }
+
+    forgetServerMeta(target.id);
     const remainingSessions = sessions.filter((session) => session.serverId !== target.id);
     setServers((current) => current.filter((server) => server.id !== target.id));
     setSessions(remainingSessions);

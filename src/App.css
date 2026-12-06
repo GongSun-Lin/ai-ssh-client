@@ -2707,6 +2707,7 @@ select,
 }
 
 .field input,
+.field textarea,
 .settings-select {
   width: 100%;
   height: 30px;
@@ -2719,17 +2720,30 @@ select,
   outline: none;
 }
 
-.field input::placeholder {
+.field textarea {
+  height: auto;
+  min-height: 88px;
+  padding: 7px 9px;
+  font-family: var(--mono-font, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.field input::placeholder,
+.field textarea::placeholder {
   color: var(--placeholder);
 }
 
 .field input:focus,
+.field textarea:focus,
 .settings-select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent-soft);
 }
 
-.field.has-error input {
+.field.has-error input,
+.field.has-error textarea {
   border-color: var(--red);
 }
 
@@ -2889,6 +2903,12 @@ select,
   color: var(--text-dim);
   background: var(--accent-soft);
   border-color: var(--accent-border);
+}
+
+.inline-alert--error {
+  color: var(--red-soft);
+  background: var(--red-soft-bg);
+  border-color: color-mix(in srgb, var(--red) 34%, transparent);
 }
 
 /* ---------- Settings ---------- */

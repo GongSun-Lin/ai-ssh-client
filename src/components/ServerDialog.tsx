@@ -3,6 +3,7 @@ import { Check, Eye, EyeOff, KeyRound, LockKeyhole, Server, ShieldCheck, X } fro
 import type { AuthType, ServerConfig } from "../types";
 import { ACCENT_COLORS, SERVER_GROUPS } from "../data";
 import { useDialogFocus } from "../hooks/useDialogFocus";
+import { errorMessage } from "../lib/ssh";
 import { uid } from "../lib/utils";
 
 interface ServerDialogProps {
@@ -10,7 +11,7 @@ interface ServerDialogProps {
   initial?: ServerConfig;
   groups: string[];
   onClose: () => void;
-  onSave: (server: ServerConfig) => void;
+  onSave: (server: ServerConfig) => Promise<void>;
 }
 
 interface FormState {
@@ -21,7 +22,7 @@ interface FormState {
   username: string;
   authType: AuthType;
   password: string;
-  privateKeyPath: string;
+  privateKey: string;
   color: string;
 }
 
@@ -30,15 +31,18 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
   const dialogRef = useRef<HTMLDivElement>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const isEdit = mode === "edit";
   const [form, setForm] = useState<FormState>({
     name: initial?.name ?? "",
     group: initial?.group ?? groups[0] ?? SERVER_GROUPS[0],
     host: initial?.host ?? "",
     port: String(initial?.port ?? 22),
     username: initial?.username ?? "root",
-    authType: initial?.authType ?? "key",
+    authType: initial?.authType ?? "password",
     password: initial?.password ?? "",
-    privateKeyPath: initial?.privateKeyPath ?? "~/.ssh/id_ed25519",
+    privateKey: initial?.privateKey ?? "",
     color: initial?.color ?? ACCENT_COLORS[0],
   });
 
@@ -46,6 +50,7 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
 
   const update = (key: keyof FormState, value: string) => {
     setForm((current) => ({ ...current, [key]: value }));
+    setSubmitError("");
     setErrors((current) => {
       if (!current[key]) return current;
       const next = { ...current };
@@ -54,8 +59,10 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
     });
   };
 
-  const handleSubmit = (event: React.FormEvent) => {
+  const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saving) return;
+
     const nextErrors: Record<string, string> = {};
     if (!form.name.trim()) nextErrors.name = "请输入服务器名称";
     if (!form.host.trim()) nextErrors.host = "请输入主机地址";
@@ -65,29 +72,38 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       nextErrors.port = "端口需在 1–65535 之间";
     }
-    if (form.authType === "password" && !form.password) {
+    const switchingAuthType = isEdit && initial != null && form.authType !== initial.authType;
+    if (form.authType === "password" && !form.password && (!isEdit || switchingAuthType)) {
       nextErrors.password = "请输入登录密码";
     }
-    if (form.authType === "key" && !form.privateKeyPath.trim()) {
-      nextErrors.privateKeyPath = "请输入私钥路径";
+    if (form.authType === "key" && !form.privateKey.trim() && (!isEdit || switchingAuthType)) {
+      nextErrors.privateKey = "请输入私钥内容";
     }
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       return;
     }
 
-    onSave({
-      id: initial?.id ?? uid("srv"),
-      name: form.name.trim(),
-      group: form.group.trim() || "未分组",
-      host: form.host.trim(),
-      port,
-      username: form.username.trim(),
-      authType: form.authType,
-      password: form.authType === "password" ? form.password : "",
-      privateKeyPath: form.authType === "key" ? form.privateKeyPath.trim() : "",
-      color: form.color,
-    });
+    setSaving(true);
+    setSubmitError("");
+    try {
+      await onSave({
+        id: initial?.id ?? uid("srv"),
+        name: form.name.trim(),
+        group: form.group.trim() || "未分组",
+        host: form.host.trim(),
+        port,
+        username: form.username.trim(),
+        authType: form.authType,
+        password: form.authType === "password" ? form.password : "",
+        privateKey: form.authType === "key" ? form.privateKey.trim() : "",
+        color: form.color,
+      });
+    } catch (error) {
+      setSubmitError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const groupOptions = Array.from(new Set([...groups, ...SERVER_GROUPS]));
@@ -221,7 +237,7 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
                   <input
                     type={showPassword ? "text" : "password"}
                     value={form.password}
-                    placeholder="输入密码"
+                    placeholder={isEdit ? "留空则沿用原密码" : "输入密码"}
                     autoComplete="off"
                     onChange={(event) => update("password", event.target.value)}
                   />
@@ -236,21 +252,28 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
                   </button>
                 </div>
                 {errors.password && <span className="field-error">{errors.password}</span>}
+                {isEdit && (
+                  <span className="field-hint">后端不会回传密码，留空表示继续使用已保存的密码。</span>
+                )}
               </label>
             ) : (
-              <label className={`field field--full${errors.privateKeyPath ? " has-error" : ""}`}>
-                <span className="field-label">私钥路径</span>
-                <input
-                  type="text"
-                  value={form.privateKeyPath}
-                  placeholder="~/.ssh/id_ed25519"
+              <label className={`field field--full${errors.privateKey ? " has-error" : ""}`}>
+                <span className="field-label">私钥内容</span>
+                <textarea
+                  value={form.privateKey}
+                  placeholder={
+                    isEdit
+                      ? "留空则沿用原私钥"
+                      : "-----BEGIN OPENSSH PRIVATE KEY-----\n…"
+                  }
                   spellCheck={false}
-                  onChange={(event) => update("privateKeyPath", event.target.value)}
+                  rows={5}
+                  onChange={(event) => update("privateKey", event.target.value)}
                 />
-                {errors.privateKeyPath && (
-                  <span className="field-error">{errors.privateKeyPath}</span>
-                )}
-                <span className="field-hint">支持 ~ 展开，例如 ~/.ssh/company_ed25519</span>
+                {errors.privateKey && <span className="field-error">{errors.privateKey}</span>}
+                <span className="field-hint">
+                  粘贴私钥文件内容（PEM / OpenSSH 格式），后端通过 JSch 使用该私钥认证。
+                </span>
               </label>
             )}
 
@@ -273,20 +296,29 @@ export function ServerDialog({ mode, initial, groups, onClose, onSave }: ServerD
               </div>
             </div>
 
+            {submitError && (
+              <div className="inline-alert inline-alert--error" role="alert">
+                <ShieldCheck size={13} />
+                {submitError}
+              </div>
+            )}
+
             <p className="form-note">
               <ShieldCheck size={13} />
-              凭据仅保存在本地设备，当前界面为演示环境，不会发起真实 SSH 连接。
+              连接配置会保存到后端数据库，密码 / 私钥由后端加密存储。
             </p>
           </div>
 
           <div className="modal-footer">
-            <span className="modal-footer-hint">连接配置会自动保存在本地</span>
+            <span className="modal-footer-hint">
+              {isEdit ? "留空的密码或私钥会沿用原凭据" : "保存后可从顶部连接菜单连接"}
+            </span>
             <div className="modal-footer-actions">
-              <button type="button" className="button button--ghost" onClick={onClose}>
+              <button type="button" className="button button--ghost" disabled={saving} onClick={onClose}>
                 取消
               </button>
-              <button type="submit" className="button button--primary">
-                {mode === "create" ? "添加服务器" : "保存更改"}
+              <button type="submit" className="button button--primary" disabled={saving}>
+                {saving ? "保存中…" : mode === "create" ? "添加服务器" : "保存更改"}
               </button>
             </div>
           </div>

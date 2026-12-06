@@ -400,8 +400,7 @@ export function SettingsDialog({ initialTab, onClose }: SettingsDialogProps) {
 
                 <div className="settings-note">
                   <Info size={14} />
-                  当前为界面演示版本：SSH 会话、SFTP 传输、终端命令与 AI 回复均在本地模拟，
-                  不会发起真实网络请求。
+                  SSH 连接配置与连接 / 断开已对接后端；SFTP 传输、终端命令执行与 AI 回复仍为本地模拟。
                 </div>
               </section>
             )}

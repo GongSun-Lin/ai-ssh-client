@@ -9,7 +9,8 @@ export interface ServerConfig {
   username: string;
   authType: AuthType;
   password: string;
-  privateKeyPath: string;
+  /** 私钥内容（认证方式为 key 时使用；后端不会回传，编辑时留空表示沿用原值） */
+  privateKey: string;
   color: string;
 }
 

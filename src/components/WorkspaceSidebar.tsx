@@ -421,7 +421,7 @@ export function WorkspaceSidebar({
       <div className="ws-footer">
         <span className="ws-footer-item">
           <span className="status-dot is-connected" aria-hidden="true" />
-          {server ? "SFTP 就绪" : "等待连接"}
+          {server ? "SFTP 模拟" : "等待连接"}
         </span>
         <span className="ws-footer-item ws-footer-item--path">
           {selectedFile?.name ?? (server ? "~/app" : "—")}
