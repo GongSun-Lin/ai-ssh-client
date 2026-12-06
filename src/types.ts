@@ -16,22 +16,16 @@ export interface ServerConfig {
 
 export type SessionStatus = "connecting" | "connected" | "disconnected" | "error";
 
-export type TerminalLineKind = "command" | "output" | "success" | "error" | "system";
-
-export interface TerminalLine {
-  id: string;
-  kind: TerminalLineKind;
-  text: string;
-  cwd?: string;
-}
-
 export interface TerminalSession {
   id: string;
   serverId: string;
   status: SessionStatus;
   cwd: string;
   startedAt: number;
-  lines: TerminalLine[];
+  /** 后端终端会话 ID，open 成功后才有 */
+  terminalSessionId?: string;
+  /** 终端原始输出（含 ANSI 转义序列，由 xterm.js 渲染） */
+  output: string;
 }
 
 export type AgentId = "ops" | "code" | "general";

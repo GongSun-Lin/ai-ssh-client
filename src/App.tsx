@@ -24,6 +24,7 @@ import {
   forgetServerMeta,
   rememberServerMeta,
   sshApi,
+  terminalApi,
   toPayload,
   toServerConfig,
 } from "./lib/ssh";
@@ -37,7 +38,6 @@ import type {
   ServerConfig,
   ServerDialogState,
   SettingsTab,
-  TerminalLine,
   TerminalSession,
   ToastItem,
   ToastTone,
@@ -47,24 +47,9 @@ import "./App.css";
 const DEFAULT_LEFT_WIDTH = 292;
 const DEFAULT_AI_WIDTH = 404;
 
-function connectionBanner(server: ServerConfig): TerminalLine[] {
-  return [
-    {
-      id: uid("line"),
-      kind: "success",
-      text: `SSH 连接已建立：${server.username}@${server.host}:${server.port}`,
-    },
-    {
-      id: uid("line"),
-      kind: "system",
-      text: "会话由后端 JSch 维护，可随时断开或重新连接。",
-    },
-    {
-      id: uid("line"),
-      kind: "system",
-      text: "提示：后端暂未提供命令执行接口，终端当前仅用于展示连接状态。",
-    },
-  ];
+/** 生成带 ANSI 颜色的终端提示行，交给 xterm.js 渲染 */
+function ansiLine(text: string, color = "31"): string {
+  return `\r\n\u001b[${color}m${text}\u001b[0m\r\n`;
 }
 
 function App() {
@@ -105,6 +90,13 @@ function App() {
 
   const replyTimerRef = useRef<number | null>(null);
   const serversLoadStartedRef = useRef(false);
+  const sessionsRef = useRef(sessions);
+  const readingSessionsRef = useRef<Set<string>>(new Set());
+  const writeQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -169,6 +161,62 @@ function App() {
       .list()
       .then((list) => setServers(list.map(toServerConfig)))
       .catch((error) => addToast(errorMessage(error), "error"));
+  }, []);
+
+  // 轮询后端终端缓冲区，把原始 PTY 输出追加到会话状态，由 xterm.js 渲染。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      for (const session of sessionsRef.current) {
+        const terminalSessionId = session.terminalSessionId;
+        if (!terminalSessionId || session.status !== "connected") continue;
+        if (readingSessionsRef.current.has(session.id)) continue;
+
+        readingSessionsRef.current.add(session.id);
+        terminalApi
+          .read(terminalSessionId)
+          .then(({ output }) => {
+            if (!output) return;
+            const closed = output.includes("[连接已断开]");
+            if (closed) {
+              void sshApi.disconnect(session.serverId).catch(() => undefined);
+            }
+            setSessions((current) =>
+              current.map((item) => {
+                if (item.id !== session.id || item.terminalSessionId !== terminalSessionId) {
+                  return item;
+                }
+                return {
+                  ...item,
+                  output: item.output + output,
+                  status: closed ? "disconnected" : item.status,
+                  terminalSessionId: closed ? undefined : item.terminalSessionId,
+                };
+              }),
+            );
+          })
+          .catch((error) => {
+            setSessions((current) =>
+              current.map((item) =>
+                item.id === session.id &&
+                item.status === "connected" &&
+                item.terminalSessionId === terminalSessionId
+                  ? {
+                      ...item,
+                      status: "error",
+                      terminalSessionId: undefined,
+                      output: item.output + ansiLine(`终端读取失败：${errorMessage(error)}`),
+                    }
+                  : item,
+              ),
+            );
+          })
+          .finally(() => {
+            readingSessionsRef.current.delete(session.id);
+          });
+      }
+    }, 120);
+
+    return () => window.clearInterval(timer);
   }, []);
 
   const openSettings = (tab: SettingsTab = "provider") => {
@@ -271,19 +319,13 @@ function App() {
       return;
     }
 
-    const connectLine: TerminalLine = {
-      id: uid("line"),
-      kind: "system",
-      text: `正在通过后端建立 SSH 连接 ${server.username}@${server.host}:${server.port} …`,
-    };
-
     let sessionId: string;
     if (existing) {
       sessionId = existing.id;
       setSessions((previous) =>
         previous.map((session) =>
           session.id === sessionId
-            ? { ...session, status: "connecting", lines: [...session.lines, connectLine] }
+            ? { ...session, status: "connecting", terminalSessionId: undefined }
             : session,
         ),
       );
@@ -295,21 +337,53 @@ function App() {
         status: "connecting",
         cwd: homeDir(server),
         startedAt: Date.now(),
-        lines: [connectLine],
+        output: "",
       };
       setSessions((current) => [...current, session]);
     }
     setActiveSessionId(sessionId);
 
+    const isStillConnecting = () =>
+      sessionsRef.current.some(
+        (session) => session.id === sessionId && session.status === "connecting",
+      );
+
     try {
       await sshApi.connect(server.id);
+    } catch (error) {
+      const message = errorMessage(error);
       setSessions((previous) =>
         previous.map((session) =>
           session.id === sessionId
+            ? { ...session, status: "error", output: ansiLine(`SSH 连接失败：${message}`) }
+            : session,
+        ),
+      );
+      addToast(`连接 ${server.name} 失败：${message}`, "error");
+      return;
+    }
+
+    if (!isStillConnecting()) {
+      // 连接期间用户已断开或关闭标签页，回收刚建立的 SSH 会话。
+      void sshApi.disconnect(server.id).catch(() => undefined);
+      return;
+    }
+
+    try {
+      const opened = await terminalApi.open(server.id, 120, 30);
+      if (!isStillConnecting()) {
+        void terminalApi.close(opened.sessionId).catch(() => undefined);
+        void sshApi.disconnect(server.id).catch(() => undefined);
+        return;
+      }
+      setSessions((previous) =>
+        previous.map((session) =>
+          session.id === sessionId && session.status === "connecting"
             ? {
                 ...session,
                 status: "connected",
-                lines: [...session.lines, ...connectionBanner(server)],
+                terminalSessionId: opened.sessionId,
+                output: opened.initialOutput,
               }
             : session,
         ),
@@ -319,19 +393,17 @@ function App() {
       const message = errorMessage(error);
       setSessions((previous) =>
         previous.map((session) =>
-          session.id === sessionId
+          session.id === sessionId && session.status === "connecting"
             ? {
                 ...session,
                 status: "error",
-                lines: [
-                  ...session.lines,
-                  { id: uid("line"), kind: "error", text: `连接失败：${message}` },
-                ],
+                terminalSessionId: undefined,
+                output: ansiLine(`终端打开失败：${message}`),
               }
             : session,
         ),
       );
-      addToast(`连接 ${server.name} 失败：${message}`, "error");
+      addToast(`打开 ${server.name} 终端失败：${message}`, "error");
     }
   };
 
@@ -339,6 +411,14 @@ function App() {
     const target = sessions.find((session) => session.id === sessionId);
     if (!target) return;
     const owner = servers.find((server) => server.id === target.serverId);
+
+    if (target.terminalSessionId) {
+      try {
+        await terminalApi.close(target.terminalSessionId);
+      } catch {
+        // 终端可能已随 SSH 会话断开，忽略即可。
+      }
+    }
 
     try {
       await sshApi.disconnect(target.serverId);
@@ -352,18 +432,13 @@ function App() {
           ? {
               ...session,
               status: "disconnected",
-              lines: [
-                ...session.lines,
-                {
-                  id: uid("line"),
-                  kind: "system",
-                  text: "连接已断开。",
-                },
-              ],
+              terminalSessionId: undefined,
+              output: session.output + ansiLine("连接已断开。", "33"),
             }
           : session,
       ),
     );
+    writeQueuesRef.current.delete(sessionId);
     if (target.status === "connected" && owner) {
       addToast(`已断开 ${owner.name}`, "info");
     }
@@ -371,10 +446,14 @@ function App() {
 
   const closeSession = (sessionId: string) => {
     const target = sessions.find((session) => session.id === sessionId);
+    if (target?.terminalSessionId) {
+      void terminalApi.close(target.terminalSessionId).catch(() => undefined);
+    }
     if (target && (target.status === "connected" || target.status === "connecting")) {
       // 关闭标签页时同步释放后端 SSH 会话，失败不影响界面。
       void sshApi.disconnect(target.serverId).catch(() => undefined);
     }
+    writeQueuesRef.current.delete(sessionId);
     const remaining = sessions.filter((session) => session.id !== sessionId);
     setSessions(remaining);
     if (activeSessionId === sessionId) {
@@ -383,50 +462,53 @@ function App() {
   };
 
   const clearSession = (sessionId: string) => {
+    const target = sessionsRef.current.find((session) => session.id === sessionId);
+    if (target?.terminalSessionId) {
+      // Ctrl+L，让远程 Shell 自行清屏。
+      void terminalApi.write(target.terminalSessionId, "\u000c").catch(() => undefined);
+    }
     setSessions((current) =>
-      current.map((session) => (session.id === sessionId ? { ...session, lines: [] } : session)),
+      current.map((session) => (session.id === sessionId ? { ...session, output: "" } : session)),
     );
   };
 
-  const runCommand = (sessionId: string, raw: string) => {
-    const command = raw.trim();
-    if (!command) return;
-    const session = sessions.find((item) => item.id === sessionId);
-    if (!session || session.status !== "connected") return;
+  /** 按会话串行发送原始按键，避免多个请求并发写入同一 Shell 导致乱序。 */
+  const sendTerminalInput = (sessionId: string, data: string) => {
+    const session = sessionsRef.current.find((item) => item.id === sessionId);
+    const terminalSessionId = session?.terminalSessionId;
+    if (!terminalSessionId || !data) return;
 
-    if (command === "clear" || command === "cls") {
-      clearSession(sessionId);
-      return;
-    }
-    if (command === "exit" || command === "logout") {
-      void disconnectSession(sessionId);
-      return;
-    }
+    const previous = writeQueuesRef.current.get(sessionId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => {
+        const current = sessionsRef.current.find((item) => item.id === sessionId);
+        if (!current || current.terminalSessionId !== terminalSessionId) return;
+        return terminalApi.write(terminalSessionId, data);
+      })
+      .catch((error) => {
+        setSessions((current) =>
+          current.map((item) =>
+            item.id === sessionId && item.terminalSessionId === terminalSessionId
+              ? {
+                  ...item,
+                  status: "error",
+                  terminalSessionId: undefined,
+                  output: item.output + ansiLine(`发送输入失败：${errorMessage(error)}`),
+                }
+              : item,
+          ),
+        );
+      });
+    writeQueuesRef.current.set(sessionId, next);
+  };
 
-    const commandLine: TerminalLine = {
-      id: uid("line"),
-      kind: "command",
-      text: command,
-      cwd: session.cwd,
-    };
-    setSessions((current) =>
-      current.map((item) =>
-        item.id === sessionId
-          ? {
-              ...item,
-              lines: [
-                ...item.lines,
-                commandLine,
-                {
-                  id: uid("line"),
-                  kind: "system",
-                  text: "后端暂未提供命令执行接口，当前仅验证 SSH 连接状态。",
-                },
-              ],
-            }
-          : item,
-      ),
-    );
+  const resizeTerminal = (sessionId: string, cols: number, rows: number) => {
+    const session = sessionsRef.current.find((item) => item.id === sessionId);
+    if (!session?.terminalSessionId) return;
+    void terminalApi
+      .resize(session.terminalSessionId, cols, rows)
+      .catch(() => undefined);
   };
 
   const saveServer = async (server: ServerConfig) => {
@@ -452,6 +534,13 @@ function App() {
     const target = deleteTarget;
     const targetSession = sessions.find((session) => session.serverId === target.id);
 
+    if (targetSession?.terminalSessionId) {
+      try {
+        await terminalApi.close(targetSession.terminalSessionId);
+      } catch {
+        // 终端可能已断开，忽略即可。
+      }
+    }
     if (targetSession && targetSession.status !== "disconnected") {
       try {
         await sshApi.disconnect(target.id);
@@ -614,9 +703,13 @@ function App() {
               onActivateSession={(sessionId) => setActiveSessionId(sessionId)}
               onCloseSession={closeSession}
               onConnect={connectToServer}
-              onRunCommand={runCommand}
+              onTerminalInput={sendTerminalInput}
+              onResize={resizeTerminal}
               onClearSession={clearSession}
               onDisconnect={disconnectSession}
+              fontFamily={terminalFont}
+              fontSize={terminalFontSize}
+              themeId={theme.id}
             />
           ) : (
             <div className="panel-placeholder">

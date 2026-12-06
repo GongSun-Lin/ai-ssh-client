@@ -1563,6 +1563,51 @@ select,
   justify-content: center;
 }
 
+/* ---------- xterm.js host ---------- */
+
+.terminal-body--xterm {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 10px;
+  overflow: hidden;
+}
+
+.terminal-body--xterm.terminal-body--empty {
+  padding: 14px 16px 16px;
+}
+
+.xterm-host {
+  flex: 1;
+  min-height: 0;
+  padding: 2px 4px;
+  overflow: hidden;
+}
+
+.xterm-host.is-hidden {
+  display: none;
+}
+
+.xterm-host .xterm-viewport {
+  background-color: transparent !important;
+  scrollbar-width: thin;
+}
+
+.xterm-host .xterm-screen canvas {
+  image-rendering: auto;
+}
+
+.terminal-state-bar--overlay {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  z-index: 5;
+  margin-top: 0;
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: blur(4px);
+}
+
 .terminal-output {
   min-height: 0;
 }

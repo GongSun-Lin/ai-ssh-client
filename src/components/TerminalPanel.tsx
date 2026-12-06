@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Eraser,
-  Keyboard,
   Plus,
   RotateCw,
   Server as ServerIcon,
@@ -9,8 +8,10 @@ import {
   Unplug,
   X,
 } from "lucide-react";
-import type { ServerConfig, TerminalLine, TerminalSession } from "../types";
-import { displayCwd } from "../lib/terminal";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+import type { ServerConfig, TerminalSession } from "../types";
 
 interface TerminalPanelProps {
   servers: ServerConfig[];
@@ -19,22 +20,13 @@ interface TerminalPanelProps {
   onActivateSession: (sessionId: string) => void;
   onCloseSession: (sessionId: string) => void;
   onConnect: (server: ServerConfig) => void;
-  onRunCommand: (sessionId: string, command: string) => void;
+  onTerminalInput: (sessionId: string, data: string) => void;
+  onResize: (sessionId: string, cols: number, rows: number) => void;
   onClearSession: (sessionId: string) => void;
   onDisconnect: (sessionId: string) => void;
-}
-
-function Prompt({ server, cwd }: { server: ServerConfig; cwd: string }) {
-  return (
-    <span className="terminal-prompt" aria-hidden="true">
-      <span className="prompt-user">{server.username}</span>
-      <span className="prompt-at">@</span>
-      <span className="prompt-host">{server.name}</span>
-      <span className="prompt-colon">:</span>
-      <span className="prompt-cwd">{displayCwd(server, cwd)}</span>
-      <span className="prompt-symbol">$</span>
-    </span>
-  );
+  fontFamily: string;
+  fontSize: number;
+  themeId: string;
 }
 
 function statusText(status: TerminalSession["status"]): string {
@@ -44,6 +36,29 @@ function statusText(status: TerminalSession["status"]): string {
   return "已断开";
 }
 
+function cssColor(variable: string, fallback: string): string {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(variable).trim();
+  return value || fallback;
+}
+
+function readTerminalTheme(): ITheme {
+  return {
+    background: cssColor("--term-bg", "#1e1e1e"),
+    foreground: cssColor("--term-text", "#d4d4d4"),
+    cursor: cssColor("--term-caret", "#4ec9b0"),
+    selectionBackground: cssColor("--selection", "#264f78"),
+    black: cssColor("--term-text", "#000000"),
+    red: cssColor("--term-error", "#f48771"),
+    green: cssColor("--term-success", "#89d185"),
+    yellow: cssColor("--term-prompt-cwd", "#cca700"),
+    blue: cssColor("--term-prompt-user", "#75beff"),
+    magenta: cssColor("--term-prompt-host", "#c586c0"),
+    cyan: cssColor("--term-prompt-at", "#4ec9b0"),
+    white: cssColor("--term-command", "#ffffff"),
+    brightBlack: cssColor("--term-muted", "#808080"),
+  };
+}
+
 export function TerminalPanel({
   servers,
   sessions,
@@ -51,40 +66,45 @@ export function TerminalPanel({
   onActivateSession,
   onCloseSession,
   onConnect,
-  onRunCommand,
+  onTerminalInput,
+  onResize,
   onClearSession,
   onDisconnect,
+  fontFamily,
+  fontSize,
+  themeId,
 }: TerminalPanelProps) {
-  const [input, setInput] = useState("");
-  const [history, setHistory] = useState<string[]>([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
   const [quickOpen, setQuickOpen] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
   const quickRef = useRef<HTMLDivElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const fitTimerRef = useRef<number | null>(null);
+  const activeSessionRef = useRef<TerminalSession | null>(null);
+  const inputHandlerRef = useRef(onTerminalInput);
+  const resizeHandlerRef = useRef(onResize);
+  const renderedSessionRef = useRef<string | null>(null);
+  const renderedTerminalRef = useRef<string | undefined>(undefined);
+  const writtenLengthRef = useRef(0);
 
   const activeSession = sessions.find((session) => session.id === activeSessionId) ?? null;
   const server = activeSession
     ? servers.find((item) => item.id === activeSession.serverId)
     : undefined;
   const connected = activeSession?.status === "connected";
+  const hasSession = Boolean(activeSession && server);
 
   useEffect(() => {
-    setInput("");
-    setHistory([]);
-    setHistoryIndex(-1);
-  }, [activeSessionId]);
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
 
   useEffect(() => {
-    if (!activeSession || activeSession.status !== "connected") return;
-    const frame = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [activeSessionId, activeSession?.status]);
+    inputHandlerRef.current = onTerminalInput;
+  }, [onTerminalInput]);
 
   useEffect(() => {
-    const element = bodyRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
-  }, [activeSession?.lines.length, activeSession?.status, activeSessionId]);
+    resizeHandlerRef.current = onResize;
+  }, [onResize]);
 
   useEffect(() => {
     if (!quickOpen) return;
@@ -95,34 +115,141 @@ export function TerminalPanel({
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [quickOpen]);
 
-  const submitCommand = (event: FormEvent) => {
-    event.preventDefault();
-    const value = input.trim();
-    if (!value || !activeSession || !connected) return;
-    onRunCommand(activeSession.id, value);
-    setHistory((current) =>
-      current[current.length - 1] === value ? current : [...current, value],
-    );
-    setHistoryIndex(-1);
-    setInput("");
-    inputRef.current?.focus();
-  };
+  // 创建 xterm 实例（仅一次），输入交给后端 write 接口。
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
 
-  const renderLine = (line: TerminalLine, session: TerminalSession, owner: ServerConfig) => {
-    if (line.kind === "command") {
-      return (
-        <div className="term-line term-line--command" key={line.id}>
-          <Prompt server={owner} cwd={line.cwd ?? session.cwd} />
-          <span className="term-command-text">{line.text}</span>
-        </div>
-      );
+    const term = new Terminal({
+      cursorBlink: true,
+      fontFamily,
+      fontSize,
+      lineHeight: 1.2,
+      scrollback: 8000,
+      convertEol: false,
+      theme: readTerminalTheme(),
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const disposable = term.onData((data) => {
+      const session = activeSessionRef.current;
+      if (session?.status === "connected" && session.terminalSessionId) {
+        inputHandlerRef.current(session.id, data);
+      }
+    });
+
+    const fitAndReport = () => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      const session = activeSessionRef.current;
+      if (session?.terminalSessionId) {
+        resizeHandlerRef.current(session.id, term.cols, term.rows);
+      }
+    };
+
+    const frame = requestAnimationFrame(fitAndReport);
+    const observer = new ResizeObserver(() => {
+      if (fitTimerRef.current) window.clearTimeout(fitTimerRef.current);
+      fitTimerRef.current = window.setTimeout(fitAndReport, 120);
+    });
+    observer.observe(host);
+
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      if (fitTimerRef.current) window.clearTimeout(fitTimerRef.current);
+      disposable.dispose();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+    // 字体 / 主题变化由下面的独立 effect 更新。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 切换会话 / 首次连上终端时重新适配尺寸并聚焦。
+  useEffect(() => {
+    const term = termRef.current;
+    const fit = fitRef.current;
+    if (!term || !fit) return;
+    const frame = requestAnimationFrame(() => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      const session = activeSessionRef.current;
+      if (session?.terminalSessionId) {
+        resizeHandlerRef.current(session.id, term.cols, term.rows);
+      }
+      if (session?.status === "connected") term.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeSession?.id, activeSession?.terminalSessionId, activeSession?.status]);
+
+  // 会话输出变化时增量写入 xterm；切换会话 / 重连时重置屏幕。
+  const sessionId = activeSession?.id;
+  const terminalSessionId = activeSession?.terminalSessionId;
+  const output = activeSession?.output ?? "";
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || !sessionId) return;
+
+    if (
+      renderedSessionRef.current !== sessionId ||
+      renderedTerminalRef.current !== terminalSessionId ||
+      output.length < writtenLengthRef.current
+    ) {
+      term.reset();
+      renderedSessionRef.current = sessionId;
+      renderedTerminalRef.current = terminalSessionId;
+      writtenLengthRef.current = 0;
     }
-    return (
-      <div className={`term-line term-line--${line.kind}`} key={line.id}>
-        {line.text || " "}
-      </div>
-    );
-  };
+
+    if (output.length > writtenLengthRef.current) {
+      term.write(output.slice(writtenLengthRef.current));
+      writtenLengthRef.current = output.length;
+      term.scrollToBottom();
+    }
+  }, [sessionId, terminalSessionId, output]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    // 父组件 applyTheme 在同一轮 commit 的 effect 中写入 CSS 变量，
+    // 放到下一帧读取，确保拿到的是新主题的颜色。
+    const frame = requestAnimationFrame(() => {
+      term.options.theme = readTerminalTheme();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [themeId]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = fontFamily;
+    term.options.fontSize = fontSize;
+    const frame = requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        return;
+      }
+      const session = activeSessionRef.current;
+      if (session?.terminalSessionId) {
+        resizeHandlerRef.current(session.id, term.cols, term.rows);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fontFamily, fontSize]);
 
   return (
     <section className="terminal-panel" aria-label="SSH 终端">
@@ -234,7 +361,7 @@ export function TerminalPanel({
             className="icon-button"
             aria-label="清空终端"
             title="清空终端"
-            disabled={!activeSession}
+            disabled={!activeSession || !connected}
             onClick={() => activeSession && onClearSession(activeSession.id)}
           >
             <Eraser size={15} />
@@ -283,13 +410,13 @@ export function TerminalPanel({
         </div>
       )}
 
-      <div
-        className={`terminal-body${activeSession ? "" : " terminal-body--empty"}`}
-        ref={bodyRef}
-        onClick={() => {
-          if (connected) inputRef.current?.focus();
-        }}
-      >
+      <div className={`terminal-body terminal-body--xterm${hasSession ? "" : " terminal-body--empty"}`}>
+        <div
+          ref={hostRef}
+          className={`xterm-host${hasSession ? "" : " is-hidden"}`}
+          aria-hidden={!hasSession}
+        />
+
         {!activeSession || !server ? (
           <div className="terminal-empty">
             <span className="terminal-empty-icon">
@@ -324,32 +451,24 @@ export function TerminalPanel({
                 ))}
               </div>
             )}
-            <span className="terminal-empty-hint">
-              <Keyboard size={12} />
-              提示：Ctrl + ` 可随时聚焦终端
-            </span>
           </div>
         ) : (
           <>
-            <div className="terminal-output">
-              {activeSession.lines.map((line) => renderLine(line, activeSession, server))}
-            </div>
-
             {activeSession.status === "connecting" && (
-              <div className="terminal-state-bar">
+              <div className="terminal-state-bar terminal-state-bar--overlay">
                 <span className="spinner" aria-hidden="true" />
-                正在建立 SSH 握手并验证凭据…
+                正在建立 SSH 连接并打开终端…
               </div>
             )}
 
             {activeSession.status === "disconnected" && (
-              <div className="terminal-state-bar terminal-state-bar--warn">
+              <div className="terminal-state-bar terminal-state-bar--warn terminal-state-bar--overlay">
                 <Unplug size={14} />
                 连接已断开
                 <button
                   type="button"
                   className="button button--compact button--secondary"
-                  onClick={() => onConnect(server)}
+                  onClick={() => onConnect(server!)}
                 >
                   <RotateCw size={12} />
                   重新连接
@@ -357,49 +476,19 @@ export function TerminalPanel({
               </div>
             )}
 
-            {(activeSession.status === "connected" || activeSession.status === "error") && (
-              <form className="terminal-input-row" onSubmit={submitCommand}>
-                <Prompt server={server} cwd={activeSession.cwd} />
-                <input
-                  ref={inputRef}
-                  id="terminal-input"
-                  className="terminal-input"
-                  type="text"
-                  value={input}
-                  placeholder="命令执行接口暂未接入，可输入 exit 断开连接"
-                  aria-label="终端命令输入"
-                  autoComplete="off"
-                  spellCheck={false}
-                  disabled={!connected}
-                  onChange={(event) => setInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "ArrowUp") {
-                      if (history.length === 0) return;
-                      event.preventDefault();
-                      const next =
-                        historyIndex === -1 ? history.length - 1 : Math.max(0, historyIndex - 1);
-                      setHistoryIndex(next);
-                      setInput(history[next]);
-                    }
-                    if (event.key === "ArrowDown") {
-                      if (historyIndex === -1) return;
-                      event.preventDefault();
-                      const next = historyIndex + 1;
-                      if (next >= history.length) {
-                        setHistoryIndex(-1);
-                        setInput("");
-                      } else {
-                        setHistoryIndex(next);
-                        setInput(history[next]);
-                      }
-                    }
-                    if (event.key === "l" && event.ctrlKey) {
-                      event.preventDefault();
-                      onClearSession(activeSession.id);
-                    }
-                  }}
-                />
-              </form>
+            {activeSession.status === "error" && (
+              <div className="terminal-state-bar terminal-state-bar--warn terminal-state-bar--overlay">
+                <Unplug size={14} />
+                终端连接失败
+                <button
+                  type="button"
+                  className="button button--compact button--secondary"
+                  onClick={() => onConnect(server!)}
+                >
+                  <RotateCw size={12} />
+                  重试
+                </button>
+              </div>
             )}
           </>
         )}

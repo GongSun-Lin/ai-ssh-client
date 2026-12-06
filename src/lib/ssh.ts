@@ -38,6 +38,18 @@ export interface SshConnectionPayload {
   userId?: string;
 }
 
+/** 打开终端会话的响应 */
+export interface TerminalOpenResult {
+  sessionId: string;
+  connectionId: string;
+  initialOutput: string;
+}
+
+/** 终端读取 / 执行命令的响应 */
+export interface TerminalOutputResult {
+  output: string;
+}
+
 const DEFAULT_API_BASE = "http://localhost:8101/api";
 
 function resolveApiBase(): string {
@@ -135,6 +147,43 @@ export const sshApi = {
     return request<void>(`/v1/ssh/${encodeURIComponent(connectionId)}/disconnect`, {
       method: "POST",
     });
+  },
+};
+
+/** 后端 SSH 终端接口封装（原始 PTY 输入输出，交给 xterm.js 渲染） */
+export const terminalApi = {
+  open(connectionId: string, cols = 120, rows = 30): Promise<TerminalOpenResult> {
+    return request<TerminalOpenResult>("/v1/ssh/terminal/open", {
+      method: "POST",
+      body: JSON.stringify({ connectionId, cols, rows }),
+    });
+  },
+
+  write(sessionId: string, input: string): Promise<void> {
+    return request<void>("/v1/ssh/terminal/write", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, input }),
+    });
+  },
+
+  read(sessionId: string): Promise<TerminalOutputResult> {
+    return request<TerminalOutputResult>(
+      `/v1/ssh/terminal/read?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+  },
+
+  resize(sessionId: string, cols: number, rows: number): Promise<void> {
+    return request<void>("/v1/ssh/terminal/resize", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, cols, rows }),
+    });
+  },
+
+  close(sessionId: string): Promise<void> {
+    return request<void>(
+      `/v1/ssh/terminal/close?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: "POST" },
+    );
   },
 };
 

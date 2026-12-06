@@ -2,7 +2,7 @@
 
 一个 VS Code 风格的 SSH 工作台，基于 **Tauri 2 + React 19 + TypeScript + Vite + Zustand** 构建。
 
-主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。SSH 连接配置的增删改查与连接/断开已对接 `walissh-server`（后端 JSch 建立真实连接）；SFTP 传输、终端命令执行和 AI 回复仍为本地模拟。
+主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。SSH 连接配置的增删改查、连接/断开以及交互式终端已对接 `walissh-server`（后端 JSch 建立真实连接，前端使用 xterm.js 渲染 PTY）；SFTP 传输和 AI 回复仍为本地模拟。
 
 ## 界面结构
 
@@ -102,6 +102,12 @@ npm run build      # TypeScript 检查 + 生产构建
 | `DELETE` | `/v1/ssh/{connectionId}` | 删除连接 |
 | `POST` | `/v1/ssh/{connectionId}/connect` | 建立 SSH 连接 |
 | `POST` | `/v1/ssh/{connectionId}/disconnect` | 断开 SSH 连接 |
+| `POST` | `/v1/ssh/terminal/open` | 打开终端会话，返回初始输出 |
+| `POST` | `/v1/ssh/terminal/write` | 写入原始按键数据 |
+| `GET` | `/v1/ssh/terminal/read` | 轮询读取终端输出 |
+| `POST` | `/v1/ssh/terminal/resize` | 调整 PTY 尺寸 |
+| `POST` | `/v1/ssh/terminal/close` | 关闭终端会话 |
+| `POST` | `/v1/ssh/terminal/exec` | 执行单条命令并读取输出 |
 
 ## 目录
 
@@ -109,7 +115,7 @@ npm run build      # TypeScript 检查 + 生产构建
 src/
   components/        # Header、WorkspaceSidebar、Terminal、Chat、Settings、弹窗等
   hooks/             # localStorage 状态、弹窗焦点管理
-  lib/               # 终端命令模拟、AI 演示回复、工具函数
+  lib/               # SSH / 终端接口封装、AI 演示回复、工具函数
   stores/            # themeStore（颜色系统）、settingsStore（模型/终端设置）
   data.ts            # 示例服务器、文件树、智能体、初始会话
   types.ts           # 领域类型
@@ -120,7 +126,7 @@ src-tauri/           # Tauri 2 外壳与窗口配置
 
 ## 说明
 
-- SSH 连接配置（创建 / 更新 / 删除 / 查询）和连接 / 断开已通过 `walissh-server` 的 `/v1/ssh/**` 接口与后端 JSch 会话对接；SFTP 传输、终端命令执行和 AI 回复仍为本地模拟。
+- SSH 连接配置（创建 / 更新 / 删除 / 查询）、连接 / 断开和交互式终端已通过 `walissh-server` 的 `/v1/ssh/**` 接口与后端 JSch 会话对接；终端使用 `@xterm/xterm` 渲染原始 PTY 输出，按键通过 `/terminal/write` 发送。SFTP 传输和 AI 回复仍为本地模拟。
 - 密码 / 私钥由后端接收并加密存储，前端不会从接口回读凭据；编辑时密码或私钥留空表示沿用原值。服务器分组和强调色暂存于浏览器 `localStorage`。
 - 大模型 API 密钥仍明文保存在浏览器 `localStorage` 中，接入真实产品时请改用系统钥匙串 / 凭据管理器。
 - 服务器强调色属于用户配置数据，不属于主题色系统；界面主题色全部来自 `themeStore`。
