@@ -1,30 +1,46 @@
 import {
-  Fragment,
+  isValidElement,
   useEffect,
   useRef,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkBreaks from "remark-breaks";
 import {
+  AlertCircle,
   Archive,
   Bug,
   Check,
+  CheckCircle2,
   ChevronDown,
   Copy,
   HardDrive,
   History,
+  Loader2,
+  Pencil,
+  RefreshCw,
   SendHorizontal,
   Sparkles,
   SquarePen,
+  Trash2,
 } from "lucide-react";
-import type { AgentId, Conversation, ServerConfig } from "../types";
-import { AGENTS, getAgent } from "../data";
-import { getProvider, useSettingsStore } from "../stores/settingsStore";
+import type {
+  AgentId,
+  AgentInfo,
+  Conversation,
+  ServerConfig,
+  ChatToolCall,
+} from "../types";
+import { formatToolArgs } from "../lib/agent";
 import { timeLabel } from "../lib/utils";
 
 interface ChatPanelProps {
   conversation: Conversation;
   conversations: Conversation[];
+  agents: AgentInfo[];
   server?: ServerConfig;
   isReplying: boolean;
   isBusy: boolean;
@@ -32,6 +48,9 @@ interface ChatPanelProps {
   onNewConversation: () => void;
   onSelectConversation: (id: string) => void;
   onChangeAgent: (agent: AgentId) => void;
+  onDeleteConversation: (id: string) => void;
+  onRenameConversation: (id: string, title: string) => void;
+  onRefreshHistory: () => Promise<void> | void;
   onCopy: (text: string) => void;
 }
 
@@ -41,71 +60,12 @@ const SUGGESTIONS = [
   { icon: Archive, text: "生成一条日志备份命令" },
 ];
 
-function InlineText({ text }: { text: string }) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
-  return (
-    <>
-      {tokens.map((token, index) => {
-        if (token.startsWith("**") && token.endsWith("**")) {
-          return <strong key={index}>{token.slice(2, -2)}</strong>;
-        }
-        if (token.startsWith("`") && token.endsWith("`")) {
-          return (
-            <code className="inline-code" key={index}>
-              {token.slice(1, -1)}
-            </code>
-          );
-        }
-        return <Fragment key={index}>{token}</Fragment>;
-      })}
-    </>
-  );
-}
-
-function TextBlock({ text }: { text: string }) {
-  const lines = text.split("\n");
-  return (
-    <div className="rich-block">
-      {lines.map((line, index) => {
-        if (!line.trim()) return <div className="md-gap" key={`gap-${index}`} />;
-        const bullet = line.match(/^[-*]\s+(.*)$/);
-        if (bullet) {
-          return (
-            <div className="md-row" key={`line-${index}`}>
-              <span className="md-marker">•</span>
-              <span className="md-text">
-                <InlineText text={bullet[1]} />
-              </span>
-            </div>
-          );
-        }
-        const numbered = line.match(/^(\d+)\.\s+(.*)$/);
-        if (numbered) {
-          return (
-            <div className="md-row" key={`line-${index}`}>
-              <span className="md-marker md-marker--number">{numbered[1]}.</span>
-              <span className="md-text">
-                <InlineText text={numbered[2]} />
-              </span>
-            </div>
-          );
-        }
-        if (line.startsWith("### ")) {
-          return (
-            <p className="md-heading" key={`line-${index}`}>
-              <InlineText text={line.slice(4)} />
-            </p>
-          );
-        }
-        return (
-          <p className="md-paragraph" key={`line-${index}`}>
-            <InlineText text={line} />
-          </p>
-        );
-      })}
-    </div>
-  );
-}
+const FALLBACK_AGENT: AgentInfo = {
+  id: "",
+  name: "智能体",
+  short: "AI",
+  description: "后端智能体",
+};
 
 function CodeBlock({ code, language }: { code: string; language: string }) {
   const [copied, setCopied] = useState(false);
@@ -136,33 +96,122 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   );
 }
 
-function RichContent({ content }: { content: string }) {
-  const segments = content.split("```");
-  const nodes: ReactNode[] = [];
+type MarkdownComponents = NonNullable<ComponentProps<typeof Markdown>["components"]>;
 
-  segments.forEach((segment, index) => {
-    if (index % 2 === 1) {
-      const normalized = segment.replace(/^\n/, "");
-      const lines = normalized.split("\n");
-      const firstLine = lines[0]?.trim() ?? "";
-      const hasLanguage = /^[a-zA-Z0-9+#.-]+$/.test(firstLine);
-      const code = (hasLanguage ? lines.slice(1) : lines).join("\n").replace(/\n+$/, "");
-      nodes.push(
-        <CodeBlock key={`code-${index}`} code={code} language={hasLanguage ? firstLine : ""} />,
-      );
-      return;
+function nodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) return nodeText(node.props.children);
+  return "";
+}
+
+const markdownComponents: MarkdownComponents = {
+  // 块级代码交给 CodeBlock（带语言标签和复制按钮），避免默认 <pre> 再包一层
+  pre({ children }) {
+    const child = Array.isArray(children) ? children[0] : children;
+    if (isValidElement<{ className?: string; children?: ReactNode }>(child)) {
+      const language = /language-([\w-]+)/.exec(child.props.className ?? "")?.[1] ?? "";
+      const code = nodeText(child.props.children).replace(/\n$/, "");
+      return <CodeBlock code={code} language={language} />;
     }
-    const text = segment.replace(/^\n+|\n+$/g, "");
-    if (!text) return;
-    nodes.push(<TextBlock text={text} key={`text-${index}`} />);
-  });
+    return <pre>{children}</pre>;
+  },
+  code({ className, children, node, ...rest }) {
+    void node;
+    return (
+      <code className={`inline-code${className ? ` ${className}` : ""}`} {...rest}>
+        {children}
+      </code>
+    );
+  },
+  a({ children, node, ...rest }) {
+    void node;
+    return (
+      <a {...rest} target="_blank" rel="noreferrer noopener">
+        {children}
+      </a>
+    );
+  },
+  table({ children, node, ...rest }) {
+    void node;
+    return (
+      <div className="md-table-wrap">
+        <table {...rest}>{children}</table>
+      </div>
+    );
+  },
+};
 
-  return <div className="rich-text">{nodes}</div>;
+function MarkdownContent({ content, user = false }: { content: string; user?: boolean }) {
+  return (
+    <div className={`markdown-content${user ? " markdown-content--user" : ""}`}>
+      <Markdown remarkPlugins={[remarkGfm, remarkBreaks]} components={markdownComponents}>
+        {content}
+      </Markdown>
+    </div>
+  );
+}
+
+function ThoughtBlock({ thought, streaming }: { thought: string; streaming: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className={`thought-block${streaming ? " is-streaming" : ""}`}>
+      <button
+        type="button"
+        className="thought-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((current) => !current)}
+      >
+        <span className="thought-icon" aria-hidden="true">
+          {streaming ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+        </span>
+        <span className="thought-title">{streaming ? "正在思考…" : "思考过程"}</span>
+        <ChevronDown
+          size={12}
+          className={`thought-chevron${expanded ? " is-open" : ""}`}
+        />
+      </button>
+      {expanded && <div className="thought-content">{thought}</div>}
+    </div>
+  );
+}
+
+function ToolActivity({ tool }: { tool: ChatToolCall }) {
+  const command = formatToolArgs(tool.args);
+  const label = tool.name === "executeCommand" ? "执行 SSH 命令" : tool.name;
+  const statusLabel =
+    tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : "完成";
+
+  return (
+    <div className={`tool-activity tool-activity--${tool.status}`}>
+      <div className="tool-activity-head">
+        <span className="tool-activity-icon" aria-hidden="true">
+          {tool.status === "running" ? (
+            <Loader2 size={12} className="spin" />
+          ) : tool.status === "error" ? (
+            <AlertCircle size={12} />
+          ) : (
+            <CheckCircle2 size={12} />
+          )}
+        </span>
+        <span className="tool-activity-name">{label}</span>
+        <span className="tool-activity-status">{statusLabel}</span>
+      </div>
+      {command && (
+        <pre className="tool-activity-command">
+          <code>$ {command}</code>
+        </pre>
+      )}
+      {tool.result && <pre className="tool-activity-output">{tool.result}</pre>}
+    </div>
+  );
 }
 
 export function ChatPanel({
   conversation,
   conversations,
+  agents,
   server,
   isReplying,
   isBusy,
@@ -170,41 +219,51 @@ export function ChatPanel({
   onNewConversation,
   onSelectConversation,
   onChangeAgent,
+  onDeleteConversation,
+  onRenameConversation,
+  onRefreshHistory,
   onCopy,
 }: ChatPanelProps) {
   const [draft, setDraft] = useState("");
   const [agentOpen, setAgentOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const messagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const agentRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
 
-  const providerId = useSettingsStore((state) => state.providerId);
-  const providerConfig = useSettingsStore((state) => state.configs[state.providerId]);
-  const provider = getProvider(providerId);
-  const modelLabel = providerConfig.model.trim() || "未配置模型";
-  const activeAgent = getAgent(conversation.agent);
+  const activeAgent =
+    agents.find((agent) => agent.id === conversation.agent) ?? agents[0] ?? FALLBACK_AGENT;
   const hasUserMessage = conversation.messages.some((message) => message.role === "user");
   const sortedConversations = [...conversations].sort(
     (left, right) => right.updatedAt - left.updatedAt,
   );
+  const lastMessage = conversation.messages[conversation.messages.length - 1];
+  const showTyping = isReplying && !(lastMessage?.role === "assistant" && lastMessage.streaming);
 
   useEffect(() => {
     setDraft("");
+    stickToBottomRef.current = true;
     if (textareaRef.current) textareaRef.current.style.height = "38px";
   }, [conversation.id]);
 
   useEffect(() => {
     const element = messagesRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
-  }, [conversation.id, conversation.messages.length, isReplying]);
+    if (element && stickToBottomRef.current) element.scrollTop = element.scrollHeight;
+  }, [conversation.id, conversation.messages, isReplying]);
 
   useEffect(() => {
     if (!agentOpen && !historyOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (agentOpen && !agentRef.current?.contains(event.target as Node)) setAgentOpen(false);
-      if (historyOpen && !historyRef.current?.contains(event.target as Node)) setHistoryOpen(false);
+      if (historyOpen && !historyRef.current?.contains(event.target as Node)) {
+        setHistoryOpen(false);
+        setRenamingId(null);
+      }
     };
     document.addEventListener("pointerdown", handlePointerDown);
     return () => document.removeEventListener("pointerdown", handlePointerDown);
@@ -228,6 +287,42 @@ export function ChatPanel({
     element.style.height = `${Math.min(element.scrollHeight, 112)}px`;
   };
 
+  const handleMessagesScroll = () => {
+    const element = messagesRef.current;
+    if (!element) return;
+    stickToBottomRef.current =
+      element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+  };
+
+  const refreshSessions = () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    void Promise.resolve(onRefreshHistory())
+      .catch(() => undefined)
+      .finally(() => setRefreshing(false));
+  };
+
+  const toggleHistory = () => {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      setRenamingId(null);
+      return;
+    }
+    setHistoryOpen(true);
+    refreshSessions();
+  };
+
+  const beginRename = (id: string, title: string) => {
+    setRenamingId(id);
+    setRenameDraft(title);
+  };
+
+  const commitRename = (id: string) => {
+    const title = renameDraft.trim();
+    if (title) onRenameConversation(id, title);
+    setRenamingId(null);
+  };
+
   return (
     <aside className="chat-panel" aria-label="AI 助手">
       <div className="chat-header">
@@ -236,12 +331,12 @@ export function ChatPanel({
         </span>
         <div className="chat-heading">
           <h2>AI 助手</h2>
-          <p title={`${provider.name} · ${modelLabel}`}>
+          <p title={`${activeAgent.name} · 服务端智能体`}>
             <span className="status-dot is-connected" aria-hidden="true" />
             <span className="chat-subtitle-text">
-              {provider.name}
+              {activeAgent.name}
               <span className="chat-subtitle-sep">·</span>
-              {modelLabel}
+              服务端
             </span>
           </p>
         </div>
@@ -252,43 +347,128 @@ export function ChatPanel({
             aria-label="历史对话"
             title="历史对话"
             aria-expanded={historyOpen}
-            onClick={() => setHistoryOpen((current) => !current)}
+            onClick={toggleHistory}
           >
             <History size={15} />
           </button>
           {historyOpen && (
             <div className="chat-history-menu">
-              <div className="chat-history-heading">最近对话</div>
-              {sortedConversations.map((item) => (
+              <div className="chat-history-heading">
+                <span>历史对话</span>
                 <button
                   type="button"
-                  key={item.id}
+                  className="chat-history-refresh"
+                  aria-label="刷新历史对话"
+                  title="刷新历史对话"
+                  disabled={refreshing}
+                  onClick={refreshSessions}
+                >
+                  <RefreshCw size={11} className={refreshing ? "spin" : undefined} />
+                </button>
+              </div>
+              {sortedConversations.length === 0 && (
+                <div className="chat-history-empty">还没有历史对话</div>
+              )}
+              {sortedConversations.map((item) => (
+                <div
                   className={`chat-history-item${
                     item.id === conversation.id ? " is-active" : ""
                   }`}
-                  onClick={() => {
-                    onSelectConversation(item.id);
-                    setHistoryOpen(false);
-                  }}
+                  key={item.id}
                 >
-                  <span className="chat-history-meta">
-                    <strong>{item.title}</strong>
-                    <small>
-                      {item.messages.length} 条消息 · {timeLabel(item.updatedAt)}
-                    </small>
-                  </span>
-                  {item.id === conversation.id && <Check size={13} />}
-                </button>
+                  {renamingId === item.id ? (
+                    <input
+                      className="chat-history-rename"
+                      value={renameDraft}
+                      autoFocus
+                      aria-label="会话标题"
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onClick={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitRename(item.id);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          setRenamingId(null);
+                        }
+                      }}
+                      onBlur={() => commitRename(item.id)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="chat-history-select"
+                      onClick={() => {
+                        onSelectConversation(item.id);
+                        setHistoryOpen(false);
+                        setRenamingId(null);
+                      }}
+                    >
+                      <span className="chat-history-meta">
+                        <strong>{item.title}</strong>
+                        <small>
+                          {item.needsLoad
+                            ? "服务端会话"
+                            : `${item.messages.length} 条消息`}
+                          {" · "}
+                          {timeLabel(item.updatedAt)}
+                        </small>
+                      </span>
+                      {item.id === conversation.id && <Check size={13} />}
+                    </button>
+                  )}
+                  {renamingId !== item.id && (
+                    <span className="chat-history-actions">
+                      <button
+                        type="button"
+                        className="chat-history-action"
+                        aria-label={`重命名 ${item.title}`}
+                        title="重命名"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          beginRename(item.id, item.title);
+                        }}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="chat-history-action is-danger"
+                        aria-label={`删除 ${item.title}`}
+                        title="删除"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onDeleteConversation(item.id);
+                          setHistoryOpen(false);
+                          setRenamingId(null);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </span>
+                  )}
+                </div>
               ))}
             </div>
           )}
         </div>
       </div>
 
-      <div className="chat-messages" ref={messagesRef} role="log" aria-live="polite">
+      <div
+        className="chat-messages"
+        ref={messagesRef}
+        role="log"
+        aria-live="polite"
+        onScroll={handleMessagesScroll}
+      >
         {conversation.messages.map((message) => {
-          const agent = getAgent(message.agent);
+          const agent =
+            agents.find((item) => item.id === message.agent) ?? activeAgent;
           if (message.role === "assistant") {
+            const tools = message.tools ?? [];
+            const thought = message.thought?.trim() ?? "";
+            const showThought = thought.length > 0 || Boolean(message.thoughtStreaming);
             return (
               <div className="chat-message chat-message--assistant" key={message.id}>
                 <span className="message-avatar" aria-hidden="true">
@@ -297,7 +477,7 @@ export function ChatPanel({
                 <div className="message-content">
                   <div className="message-meta">
                     <span>
-                      Wali AI <span className="message-meta-sep">·</span> {agent.name}
+                      {agent.name} <span className="message-meta-sep">·</span> Wali AI
                     </span>
                     <span>{timeLabel(message.createdAt)}</span>
                     <button
@@ -310,8 +490,31 @@ export function ChatPanel({
                       <Copy size={11} />
                     </button>
                   </div>
-                  <div className="message-bubble">
-                    <RichContent content={message.content} />
+                  <div className={`message-bubble${message.streaming ? " is-streaming" : ""}`}>
+                    {showThought && (
+                      <ThoughtBlock
+                        thought={thought}
+                        streaming={Boolean(message.thoughtStreaming)}
+                      />
+                    )}
+                    {tools.length > 0 && (
+                      <div className="tool-activities">
+                        {tools.map((tool) => (
+                          <ToolActivity tool={tool} key={tool.id} />
+                        ))}
+                      </div>
+                    )}
+                    {message.content ? (
+                      <MarkdownContent content={message.content} />
+                    ) : message.streaming && !showThought && tools.length === 0 ? (
+                      <span className="message-thinking">
+                        <Loader2 size={12} className="spin" />
+                        正在思考…
+                      </span>
+                    ) : null}
+                    {message.streaming && message.content && (
+                      <span className="stream-caret" aria-hidden="true" />
+                    )}
                   </div>
                 </div>
               </div>
@@ -325,7 +528,7 @@ export function ChatPanel({
                   <span>你</span>
                 </div>
                 <div className="message-bubble">
-                  <p className="user-text">{message.content}</p>
+                  <MarkdownContent content={message.content} user />
                 </div>
               </div>
             </div>
@@ -353,7 +556,7 @@ export function ChatPanel({
           </div>
         )}
 
-        {isReplying && (
+        {showTyping && (
           <div className="chat-message chat-message--assistant">
             <span className="message-avatar" aria-hidden="true">
               <Sparkles size={13} />
@@ -361,7 +564,7 @@ export function ChatPanel({
             <div className="message-content">
               <div className="message-meta">
                 <span>
-                  Wali AI <span className="message-meta-sep">·</span> {activeAgent.name}
+                  {activeAgent.name} <span className="message-meta-sep">·</span> Wali AI
                 </span>
               </div>
               <div className="message-bubble message-bubble--typing">
@@ -408,7 +611,7 @@ export function ChatPanel({
                 {agentOpen && (
                   <div className="composer-popover agent-popover" role="listbox">
                     <div className="composer-popover-heading">选择智能体</div>
-                    {AGENTS.map((agent) => (
+                    {agents.map((agent) => (
                       <button
                         type="button"
                         role="option"

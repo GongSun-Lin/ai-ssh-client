@@ -74,7 +74,7 @@ export function errorMessage(error: unknown): string {
   return "操作失败，请稍后重试";
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {

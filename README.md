@@ -2,7 +2,7 @@
 
 一个 VS Code 风格的 SSH 工作台，基于 **Tauri 2 + React 19 + TypeScript + Vite + Zustand** 构建。
 
-主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。SSH 连接配置的增删改查、连接/断开以及交互式终端已对接 `walissh-server`（后端 JSch 建立真实连接，前端使用 xterm.js 渲染 PTY）；SFTP 传输和 AI 回复仍为本地模拟。
+主界面由顶部标题栏、左侧资源管理器、中间终端和右侧 AI 对话面板组成。主题色由 `themeStore` 统一管理，支持 4 套主题；终端颜色与字体随主题/设置实时联动。SSH 连接配置的增删改查、连接/断开、交互式终端以及 AI 智能体均已对接 `walissh-server`（后端 JSch 建立真实连接，前端使用 xterm.js 渲染 PTY；AI 使用服务端 ADK 智能体并通过 SSE 流式返回）；SFTP 传输仍为本地模拟。
 
 ## 界面结构
 
@@ -33,9 +33,18 @@
 
 - AI 消息居左、用户消息居右
 - 底部输入框：发送、智能体选择、新建对话
-- 历史对话、建议问题、Markdown / 代码块与复制
+- 智能体列表来自服务端 `/v1/agent/query_ai_agent_config_list`
+- 对话通过 `/v1/agent/chat_stream`（POST SSE）流式返回：正文增量、思考过程、工具调用、工具结果、错误与完成事件
+- 思考过程（`thought` 事件）以可折叠块展示：流式时显示“正在思考…”，点击展开/收起思考内容
+- AI 的工具调用（`executeCommand`）在**当前激活的 SSH 终端**中执行，命令与结果会同步出现在终端里
+- 每条回复中的工具调用以卡片展示：执行中 / 完成 / 失败，含命令与输出预览
+- 新建对话在发送首条消息时调用 `create_session`，后续消息复用该 `sessionId`
+- 历史对话支持服务端列表、详情回放、重命名与删除
+- AI 与用户消息均使用 `react-markdown` + `remark-gfm` 渲染：标题、表格、任务列表、引用、链接、行内代码与代码块；代码块保留语言标签与复制按钮
+- `remark-breaks` 保留聊天中的单行换行
+- 建议问题
 - 当前服务器上下文标签
-- 顶部展示当前大模型提供商与模型名称
+- 顶部展示当前智能体名称
 - 宽度可拖拽（320–620px）
 
 ## 主题与设置
@@ -109,13 +118,27 @@ npm run build      # TypeScript 检查 + 生产构建
 | `POST` | `/v1/ssh/terminal/close` | 关闭终端会话 |
 | `POST` | `/v1/ssh/terminal/exec` | 执行单条命令并读取输出 |
 
+### Agent 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/v1/agent/query_ai_agent_config_list` | 查询智能体配置列表 |
+| `POST` | `/v1/agent/create_session` | 创建会话 |
+| `POST` | `/v1/agent/chat_stream` | 流式对话（SSE，携带 `terminalSessionId` 时由智能体执行 SSH 命令） |
+| `POST` | `/v1/agent/session/detail` | 查询会话详情与消息列表 |
+| `POST` | `/v1/agent/session/list` | 分页查询历史会话 |
+| `POST` | `/v1/agent/session/title` | 修改会话标题 |
+| `POST` | `/v1/agent/session/delete` | 删除会话 |
+
+非流式 `/v1/agent/chat` 未接入；对话统一走 `chat_stream`。
+
 ## 目录
 
 ```text
 src/
   components/        # Header、WorkspaceSidebar、Terminal、Chat、Settings、弹窗等
   hooks/             # localStorage 状态、弹窗焦点管理
-  lib/               # SSH / 终端接口封装、AI 演示回复、工具函数
+  lib/               # SSH / 终端接口、Agent SSE 客户端、工具函数
   stores/            # themeStore（颜色系统）、settingsStore（模型/终端设置）
   data.ts            # 示例服务器、文件树、智能体、初始会话
   types.ts           # 领域类型
@@ -126,7 +149,10 @@ src-tauri/           # Tauri 2 外壳与窗口配置
 
 ## 说明
 
-- SSH 连接配置（创建 / 更新 / 删除 / 查询）、连接 / 断开和交互式终端已通过 `walissh-server` 的 `/v1/ssh/**` 接口与后端 JSch 会话对接；终端使用 `@xterm/xterm` 渲染原始 PTY 输出，按键通过 `/terminal/write` 发送。SFTP 传输和 AI 回复仍为本地模拟。
+- SSH 连接配置（创建 / 更新 / 删除 / 查询）、连接 / 断开和交互式终端已通过 `walissh-server` 的 `/v1/ssh/**` 接口与后端 JSch 会话对接；终端使用 `@xterm/xterm` 渲染原始 PTY 输出，按键通过 `/terminal/write` 发送。
+- AI 对话已通过 `/v1/agent/**` 接入服务端 ADK 智能体，流式事件由 `src/lib/agent.ts` 手工解析（`EventSource` 不支持 POST JSON）。发送消息时会自动带上当前激活终端的 `terminalSessionId`，智能体的 `executeCommand` 工具因此能在真实 SSH 终端中执行命令，命令和输出会同时出现在终端与对话的工具卡片中。
+- 后端目前 `THOUGHT` 与 `TEXT` 共用 `textPayload`（载荷内 `event` 恒为 `text`）和同一个 `textAccumulator`，因此前端以 SSE 事件名 `thought` 识别思考事件，并改用增量 `content` 累加正文/思考，避免 `fullText` 把思考内容混入最终答案。
+- 智能体配置中的 `tool-adk-list` 必须是 YAML 列表，否则 `List<ToolAdk>` 绑定为空、`executeCommand` 不会注册（模型只会输出伪工具文本）。
 - 密码 / 私钥由后端接收并加密存储，前端不会从接口回读凭据；编辑时密码或私钥留空表示沿用原值。服务器分组和强调色暂存于浏览器 `localStorage`。
-- 大模型 API 密钥仍明文保存在浏览器 `localStorage` 中，接入真实产品时请改用系统钥匙串 / 凭据管理器。
+- 设置中的大模型 API 密钥仅用于界面展示与本地存储；实际对话模型由服务端 `ssh-agent.yml` 配置。
 - 服务器强调色属于用户配置数据，不属于主题色系统；界面主题色全部来自 `themeStore`。

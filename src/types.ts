@@ -28,9 +28,23 @@ export interface TerminalSession {
   output: string;
 }
 
-export type AgentId = "ops" | "code" | "general";
+/** 智能体 ID 由后端下发，前端不再写死枚举 */
+export type AgentId = string;
 
 export type ChatRole = "user" | "assistant";
+
+export type ToolStatus = "running" | "success" | "error";
+
+/** 对话气泡里展示的一次工具调用（SSH 命令执行） */
+export interface ChatToolCall {
+  id: string;
+  name: string;
+  /** 原始工具参数 JSON（后端下发的是序列化后的字符串） */
+  args?: string;
+  /** 工具返回结果（后端下发的是截断后的 JSON 预览） */
+  result?: string;
+  status: ToolStatus;
+}
 
 export interface ChatMessage {
   id: string;
@@ -38,15 +52,27 @@ export interface ChatMessage {
   content: string;
   agent: AgentId;
   createdAt: number;
+  /** assistant 消息中发生的工具调用，前端按卡片渲染 */
+  tools?: ChatToolCall[];
+  /** 思考过程（流式累积，前端折叠展示） */
+  thought?: string;
+  /** 思考是否仍在输出 */
+  thoughtStreaming?: boolean;
+  /** 是否仍在流式输出 */
+  streaming?: boolean;
 }
 
 export interface Conversation {
   id: string;
+  /** 后端会话 ID；新对话在首条消息发送时创建 */
+  sessionId?: string;
   title: string;
   agent: AgentId;
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];
+  /** 来自服务端历史列表但尚未拉取详情的占位会话 */
+  needsLoad?: boolean;
 }
 
 export type FocusArea = "servers" | "terminal" | "ai";

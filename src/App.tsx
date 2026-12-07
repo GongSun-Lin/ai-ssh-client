@@ -16,8 +16,16 @@ import { ChatPanel } from "./components/ChatPanel";
 import { StatusBar } from "./components/StatusBar";
 import { ToastStack } from "./components/ToastStack";
 import { usePersistentState } from "./hooks/usePersistentState";
-import { createConversation, createSeedConversation } from "./data";
-import { buildAssistantReply } from "./lib/ai";
+import { AGENTS, createConversation } from "./data";
+import {
+  agentApi,
+  formatToolResult,
+  parseServerTime,
+  toAgentInfo,
+  toChatMessages,
+  toolResultFailed,
+  type SessionListItemDto,
+} from "./lib/agent";
 import { homeDir } from "./lib/terminal";
 import {
   errorMessage,
@@ -33,7 +41,9 @@ import { applyTheme, getTheme, useThemeStore } from "./stores/themeStore";
 import { getProvider, useSettingsStore } from "./stores/settingsStore";
 import type {
   AgentId,
+  AgentInfo,
   ChatMessage,
+  ChatToolCall,
   Conversation,
   ServerConfig,
   ServerDialogState,
@@ -54,9 +64,10 @@ function ansiLine(text: string, color = "31"): string {
 
 function App() {
   const [servers, setServers] = useState<ServerConfig[]>([]);
+  const [agents, setAgents] = useState<AgentInfo[]>(AGENTS);
   const [conversations, setConversations] = usePersistentState<Conversation[]>(
     "walissh.conversations.v1",
-    () => [createSeedConversation()],
+    () => [],
   );
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -88,11 +99,17 @@ function App() {
   const terminalFont = useSettingsStore((state) => state.terminalFont);
   const terminalFontSize = useSettingsStore((state) => state.terminalFontSize);
 
-  const replyTimerRef = useRef<number | null>(null);
   const serversLoadStartedRef = useRef(false);
+  const agentsLoadStartedRef = useRef(false);
+  const conversationsRef = useRef(conversations);
   const sessionsRef = useRef(sessions);
   const readingSessionsRef = useRef<Set<string>>(new Set());
   const writeQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const loadingDetailsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   useEffect(() => {
     sessionsRef.current = sessions;
@@ -103,14 +120,10 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
-    return () => {
-      if (replyTimerRef.current) window.clearTimeout(replyTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
     if (conversations.length === 0) {
-      const conversation = createConversation("ops", servers[0]);
+      const agent = agents[0];
+      if (!agent) return;
+      const conversation = createConversation(agent.id, servers[0], agent);
       setConversations([conversation]);
       setActiveConversationId(conversation.id);
       return;
@@ -118,7 +131,7 @@ function App() {
     if (!conversations.some((conversation) => conversation.id === activeConversationId)) {
       setActiveConversationId(conversations[0].id);
     }
-  }, [conversations, activeConversationId, servers, sessions, setConversations]);
+  }, [agents, conversations, activeConversationId, servers, sessions, setConversations]);
 
   useEffect(() => {
     const handleFocusIn = (event: FocusEvent) => {
@@ -153,6 +166,98 @@ function App() {
       setToasts((current) => current.filter((toast) => toast.id !== id));
     }, 3600);
   };
+
+  /** 把服务端历史会话合并进本地会话列表（按 sessionId 去重） */
+  const mergeServerSessions = (
+    entries: Array<{ record: SessionListItemDto; agentId: string }>,
+  ) => {
+    setConversations((current) => {
+      const next = [...current];
+      for (const { record, agentId } of entries) {
+        const updatedAt = parseServerTime(record.lastUpdateTime) ?? Date.now();
+        const createdAt = parseServerTime(record.createTime) ?? updatedAt;
+        const index = next.findIndex((item) => item.sessionId === record.sessionId);
+        if (index >= 0) {
+          const existing = next[index];
+          const serverTitle = record.title?.trim();
+          // 后端未聊过的会话标题是占位值，不要覆盖本地更具体的标题
+          const isPlaceholderTitle =
+            !serverTitle || serverTitle === "新会话" || serverTitle === "新的对话";
+          next[index] = {
+            ...existing,
+            title: isPlaceholderTitle ? existing.title : serverTitle,
+            updatedAt: Math.max(existing.updatedAt, updatedAt),
+          };
+        } else {
+          next.push({
+            id: uid("conv"),
+            sessionId: record.sessionId,
+            title: record.title?.trim() || record.firstUserMessage?.trim() || "历史对话",
+            agent: agentId,
+            createdAt,
+            updatedAt,
+            messages: [],
+            needsLoad: true,
+          });
+        }
+      }
+      return next;
+    });
+  };
+
+  const loadServerSessions = async (agentList: AgentInfo[]) => {
+    const results = await Promise.all(
+      agentList.map(async (agent) => {
+        const page = await agentApi.listSessions(agent.id, undefined, 1, 50);
+        return page.records.map((record) => ({ record, agentId: agent.id }));
+      }),
+    );
+    mergeServerSessions(results.flat());
+  };
+
+  useEffect(() => {
+    if (agentsLoadStartedRef.current) return;
+    agentsLoadStartedRef.current = true;
+    agentApi
+      .queryConfigs()
+      .then(async (list) => {
+        const infos = list.map(toAgentInfo).filter((agent) => Boolean(agent.id));
+        if (infos.length === 0) return;
+        const ids = new Set(infos.map((agent) => agent.id));
+        setAgents(infos);
+        // 本地草稿会话（未创建后端会话）迁移到后端真实智能体 ID
+        const primary = infos[0];
+        setConversations((current) =>
+          current.map((conversation) => {
+            if (conversation.sessionId || ids.has(conversation.agent)) return conversation;
+            const hasUserMessage = conversation.messages.some(
+              (message) => message.role === "user",
+            );
+            if (hasUserMessage) {
+              return {
+                ...conversation,
+                agent: primary.id,
+                messages: conversation.messages.map((message) => ({
+                  ...message,
+                  agent: primary.id,
+                })),
+              };
+            }
+            // 还没聊过：用后端智能体名称重新生成开场白
+            const fresh = createConversation(primary.id, undefined, primary);
+            return { ...conversation, agent: primary.id, messages: fresh.messages };
+          }),
+        );
+        try {
+          await loadServerSessions(infos);
+        } catch (error) {
+          addToast(`加载历史会话失败：${errorMessage(error)}`, "error");
+        }
+      })
+      .catch((error) => addToast(`加载智能体配置失败：${errorMessage(error)}`, "error"));
+    // 只在首次挂载时拉取配置
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (serversLoadStartedRef.current) return;
@@ -226,8 +331,13 @@ function App() {
 
   const startConversation = () => {
     setAiVisible(true);
-    const agent = activeConversation?.agent ?? "ops";
-    const conversation = createConversation(agent, activeServer);
+    const preferred = activeConversation?.agent;
+    const agent = agents.find((item) => item.id === preferred) ?? agents[0];
+    if (!agent) {
+      addToast("尚未加载到可用智能体", "error");
+      return;
+    }
+    const conversation = createConversation(agent.id, activeServer, agent);
     setConversations((current) => [conversation, ...current]);
     setActiveConversationId(conversation.id);
     window.setTimeout(() => {
@@ -235,72 +345,392 @@ function App() {
     }, 80);
   };
 
-  const changeAgent = (agent: AgentId) => {
+  const changeAgent = (agentId: AgentId) => {
     if (!activeConversation) return;
-    const conversationId = activeConversation.id;
+    const conversation = activeConversation;
+    const target = agents.find((item) => item.id === agentId);
+    if (!target) {
+      addToast("未知智能体", "error");
+      return;
+    }
+    // 已绑定后端会话或已有用户消息时，切换智能体需要开启新会话
+    if (conversation.sessionId || conversation.messages.some((message) => message.role === "user")) {
+      const next = createConversation(target.id, activeServer, target);
+      setConversations((current) => [next, ...current]);
+      setActiveConversationId(next.id);
+      addToast(`已切换到 ${target.name}，开启新对话`, "info");
+      return;
+    }
     setConversations((current) =>
-      current.map((conversation) =>
-        conversation.id === conversationId
-          ? { ...conversation, agent, updatedAt: Date.now() }
-          : conversation,
+      current.map((item) =>
+        item.id === conversation.id
+          ? {
+              ...item,
+              agent: agentId,
+              messages: item.messages.map((message) => ({ ...message, agent: agentId })),
+              updatedAt: Date.now(),
+            }
+          : item,
       ),
     );
   };
 
+  const loadConversationDetail = async (conversation: Conversation) => {
+    const sessionId = conversation.sessionId;
+    if (!sessionId || loadingDetailsRef.current.has(conversation.id)) return;
+    loadingDetailsRef.current.add(conversation.id);
+    try {
+      const detail = await agentApi.sessionDetail(conversation.agent, sessionId);
+      const messages = toChatMessages(detail.messages ?? [], conversation.agent);
+      setConversations((current) =>
+        current.map((item) =>
+          item.id === conversation.id
+            ? {
+                ...item,
+                title: detail.title?.trim() || item.title,
+                messages: messages.length > 0 ? messages : item.messages,
+                needsLoad: false,
+                updatedAt: parseServerTime(detail.lastUpdateTime) ?? item.updatedAt,
+              }
+            : item,
+        ),
+      );
+    } catch (error) {
+      addToast(`加载会话详情失败：${errorMessage(error)}`, "error");
+      setConversations((current) =>
+        current.map((item) =>
+          item.id === conversation.id ? { ...item, needsLoad: true } : item,
+        ),
+      );
+    } finally {
+      loadingDetailsRef.current.delete(conversation.id);
+    }
+  };
+
+  const selectConversation = (conversationId: string) => {
+    setActiveConversationId(conversationId);
+    const conversation = conversationsRef.current.find((item) => item.id === conversationId);
+    if (conversation?.sessionId && conversation.needsLoad) {
+      void loadConversationDetail(conversation);
+    }
+  };
+
+  const deleteConversation = async (conversationId: string) => {
+    const conversation = conversationsRef.current.find((item) => item.id === conversationId);
+    if (!conversation) return;
+    if (!window.confirm(`确定删除对话「${conversation.title}」？`)) return;
+
+    if (conversation.sessionId) {
+      try {
+        await agentApi.deleteSession(conversation.agent, conversation.sessionId);
+      } catch (error) {
+        addToast(`删除会话失败：${errorMessage(error)}`, "error");
+        return;
+      }
+    }
+
+    const remaining = conversationsRef.current.filter((item) => item.id !== conversationId);
+    const next =
+      remaining.length > 0
+        ? remaining
+        : [createConversation(agents[0]?.id ?? conversation.agent, activeServer, agents[0])];
+    setConversations(next);
+    if (activeConversationId === conversationId) {
+      setActiveConversationId(next[0].id);
+    }
+    addToast("已删除对话", "info");
+  };
+
+  const renameConversation = async (conversationId: string, title: string) => {
+    const conversation = conversationsRef.current.find((item) => item.id === conversationId);
+    if (!conversation) return;
+    const normalized = title.trim();
+    if (!normalized || normalized === conversation.title) return;
+
+    if (conversation.sessionId) {
+      try {
+        await agentApi.updateSessionTitle(conversation.agent, conversation.sessionId, normalized);
+      } catch (error) {
+        addToast(`重命名失败：${errorMessage(error)}`, "error");
+        return;
+      }
+    }
+
+    setConversations((current) =>
+      current.map((item) =>
+        item.id === conversationId
+          ? { ...item, title: normalized, updatedAt: Date.now() }
+          : item,
+      ),
+    );
+  };
+
+  const refreshHistory = async () => {
+    try {
+      await loadServerSessions(agents);
+    } catch (error) {
+      addToast(`刷新历史会话失败：${errorMessage(error)}`, "error");
+    }
+  };
+
   const sendMessage = (text: string) => {
     const value = text.trim();
-    if (!value || !activeConversation || replyingConversationId) return;
-    const conversationId = activeConversation.id;
-    const agent = activeConversation.agent;
+    if (!value || replyingConversationId) return;
+    const conversation = conversationsRef.current.find(
+      (item) => item.id === activeConversationId,
+    );
+    if (!conversation) return;
+
+    const conversationId = conversation.id;
+    const agentId = conversation.agent;
     const now = Date.now();
     const userMessage: ChatMessage = {
       id: uid("msg"),
       role: "user",
       content: value,
-      agent,
+      agent: agentId,
       createdAt: now,
     };
 
     setConversations((current) =>
-      current.map((conversation) => {
-        if (conversation.id !== conversationId) return conversation;
-        const hasUserMessage = conversation.messages.some((message) => message.role === "user");
+      current.map((item) => {
+        if (item.id !== conversationId) return item;
+        const hasUserMessage = item.messages.some((message) => message.role === "user");
         return {
-          ...conversation,
+          ...item,
           title: hasUserMessage
-            ? conversation.title
+            ? item.title
             : value.length > 24
               ? `${value.slice(0, 24)}…`
               : value,
-          messages: [...conversation.messages, userMessage],
+          messages: [...item.messages, userMessage],
           updatedAt: now,
         };
       }),
     );
     setReplyingConversationId(conversationId);
 
-    const replyTimer = window.setTimeout(() => {
-      const reply: ChatMessage = {
-        id: uid("msg"),
+    // 智能体在当前激活的 SSH 终端里执行命令；没有连接时只做纯文本对话
+    const terminalSessionId = sessionsRef.current.find(
+      (session) =>
+        session.id === activeSessionId &&
+        session.status === "connected" &&
+        Boolean(session.terminalSessionId),
+    )?.terminalSessionId;
+
+    const assistantId = uid("msg");
+    const toolCache = new Map<string, ChatToolCall>();
+    let assistantInserted = false;
+    let settled = false;
+    let sawThought = false;
+
+    const ensureAssistant = () => {
+      if (assistantInserted) return;
+      assistantInserted = true;
+      const message: ChatMessage = {
+        id: assistantId,
         role: "assistant",
-        agent,
-        content: buildAssistantReply(value, agent, activeServer),
+        agent: agentId,
+        content: "",
         createdAt: Date.now(),
+        tools: [],
+        thought: "",
+        thoughtStreaming: false,
+        streaming: true,
       };
       setConversations((current) =>
-        current.map((conversation) =>
-          conversation.id === conversationId
-            ? {
-                ...conversation,
-                messages: [...conversation.messages, reply],
-                updatedAt: Date.now(),
-              }
-            : conversation,
+        current.map((item) =>
+          item.id === conversationId
+            ? { ...item, messages: [...item.messages, message], updatedAt: Date.now() }
+            : item,
         ),
       );
-      setReplyingConversationId((current) => (current === conversationId ? null : current));
-    }, 1150 + Math.round(Math.random() * 450));
-    replyTimerRef.current = replyTimer;
+    };
+
+    const patchAssistant = (patch: (message: ChatMessage) => ChatMessage) => {
+      setConversations((current) =>
+        current.map((item) => {
+          if (item.id !== conversationId) return item;
+          return {
+            ...item,
+            updatedAt: Date.now(),
+            messages: item.messages.map((message) =>
+              message.id === assistantId ? patch(message) : message,
+            ),
+          };
+        }),
+      );
+    };
+
+    const upsertTool = (tool: ChatToolCall) => {
+      ensureAssistant();
+      toolCache.set(tool.id, tool);
+      setConversations((current) =>
+        current.map((item) => {
+          if (item.id !== conversationId) return item;
+          return {
+            ...item,
+            updatedAt: Date.now(),
+            messages: item.messages.map((message) => {
+              if (message.id !== assistantId) return message;
+              const tools = message.tools ?? [];
+              const index = tools.findIndex((entry) => entry.id === tool.id);
+              const nextTools =
+                index >= 0
+                  ? tools.map((entry, entryIndex) =>
+                      entryIndex === index ? { ...entry, ...tool } : entry,
+                    )
+                  : [...tools, tool];
+              // 开始执行工具时，思考阶段已经结束
+              return { ...message, tools: nextTools, thoughtStreaming: false };
+            }),
+          };
+        }),
+      );
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (assistantInserted) {
+        patchAssistant((message) => ({
+          ...message,
+          streaming: false,
+          thoughtStreaming: false,
+        }));
+      }
+      setReplyingConversationId((current) =>
+        current === conversationId ? null : current,
+      );
+    };
+
+    void (async () => {
+      let sessionId: string;
+      try {
+        const current = conversationsRef.current.find((item) => item.id === conversationId);
+        if (current?.sessionId) {
+          sessionId = current.sessionId;
+        } else {
+          const created = await agentApi.createSession(agentId);
+          sessionId = created.sessionId;
+          setConversations((items) =>
+            items.map((item) =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    sessionId,
+                    title: created.title?.trim() || item.title,
+                  }
+                : item,
+            ),
+          );
+        }
+      } catch (error) {
+        const message = `创建会话失败：${errorMessage(error)}`;
+        ensureAssistant();
+        patchAssistant((item) => ({ ...item, content: message, streaming: false }));
+        addToast(message, "error");
+        finish();
+        return;
+      }
+
+      try {
+        await agentApi.chatStream(
+          { agentId, sessionId, message: value, terminalSessionId },
+          {
+            onText: ({ content, partial }) => {
+              ensureAssistant();
+              patchAssistant((message) => ({
+                ...message,
+                // 后端 TEXT/THOUGHT 共用 textAccumulator，fullText 会混入思考内容，
+                // 所以只用增量 content 重建答案：partial 追加，非 partial 覆盖为完整答案
+                content: partial ? `${message.content}${content}` : content,
+                thoughtStreaming: false,
+                streaming: true,
+              }));
+            },
+            onThought: ({ content, partial }) => {
+              sawThought = true;
+              ensureAssistant();
+              patchAssistant((message) => ({
+                ...message,
+                thought: partial ? `${message.thought ?? ""}${content}` : content,
+                thoughtStreaming: true,
+                streaming: true,
+              }));
+            },
+            onToolCall: ({ toolCallId, toolName, toolArgs }) => {
+              const id = toolCallId || uid("tool");
+              upsertTool({
+                id,
+                name: toolName || "executeCommand",
+                args: toolArgs,
+                status: "running",
+              });
+            },
+            onToolResult: ({ toolCallId, toolName, content }) => {
+              // 个别模型/事件不携带 toolCallId，回填到最后一次执行中的工具上
+              let id = toolCallId;
+              if (!id) {
+                const running = Array.from(toolCache.values()).filter(
+                  (tool) => tool.status === "running",
+                );
+                id = running[running.length - 1]?.id;
+              }
+              if (!id) id = uid("tool");
+              const previous = toolCache.get(id);
+              const result = content ? formatToolResult(content) : previous?.result;
+              upsertTool({
+                id,
+                name: toolName || previous?.name || "executeCommand",
+                args: previous?.args,
+                result,
+                status: toolResultFailed(content) ? "error" : "success",
+              });
+            },
+            onError: ({ content }) => {
+              ensureAssistant();
+              patchAssistant((message) => ({
+                ...message,
+                content: message.content ? `${message.content}\n\n${content}` : content,
+                streaming: false,
+              }));
+            },
+            onDone: ({ content, fullText }) => {
+              const fallback = fullText || content;
+              if (!assistantInserted && !fallback) return;
+              ensureAssistant();
+              patchAssistant((message) => ({
+                ...message,
+                // 已有真实答案时保留；出现过思考时不要把混入的 fullText 当作正文
+                content: message.content || (sawThought ? "" : fallback),
+                thoughtStreaming: false,
+                streaming: false,
+              }));
+            },
+            onMultimodal: ({ fileUri, mimeType }) => {
+              ensureAssistant();
+              const label = fileUri || mimeType || "附件";
+              patchAssistant((message) => ({
+                ...message,
+                content: `${message.content}${message.content ? "\n\n" : ""}[附件] ${label}`,
+              }));
+            },
+          },
+        );
+      } catch (error) {
+        const message = `对话失败：${errorMessage(error)}`;
+        ensureAssistant();
+        patchAssistant((item) => ({
+          ...item,
+          content: item.content ? `${item.content}\n\n${message}` : message,
+          streaming: false,
+        }));
+        addToast(message, "error");
+      } finally {
+        finish();
+      }
+    })();
   };
 
   const copyText = (text: string) => {
@@ -752,13 +1182,17 @@ function App() {
                 <ChatPanel
                   conversation={activeConversation}
                   conversations={conversations}
+                  agents={agents}
                   server={activeServer}
                   isReplying={Boolean(isReplying)}
                   isBusy={replyingConversationId !== null}
                   onSend={sendMessage}
                   onNewConversation={startConversation}
-                  onSelectConversation={(id) => setActiveConversationId(id)}
+                  onSelectConversation={selectConversation}
                   onChangeAgent={changeAgent}
+                  onDeleteConversation={deleteConversation}
+                  onRenameConversation={renameConversation}
+                  onRefreshHistory={refreshHistory}
                   onCopy={copyText}
                 />
               ) : (

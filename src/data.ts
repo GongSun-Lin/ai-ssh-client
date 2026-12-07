@@ -44,28 +44,27 @@ export const ACCENT_COLORS = [
 
 export const SERVER_GROUPS = ["生产环境", "预发布", "开发环境", "边缘节点"];
 
-function greetingContent(agentId: AgentId, server?: ServerConfig): string {
-  const agent = getAgent(agentId);
-  const role =
-    agentId === "ops"
-      ? "我可以帮你排查故障、生成命令，或解释服务器日志。"
-      : agentId === "code"
-        ? "可以把代码、脚本或配置贴给我，我会结合当前环境分析。"
-        : "可以问我任何技术问题，我会尽量给出清晰的思路。";
+function greetingContent(agent: AgentInfo, server?: ServerConfig): string {
+  const role = `我可以连接到当前服务器执行命令、分析输出，并根据结果继续下一步排查。`;
   const context = server
-    ? `当前上下文：**${server.name}**（${server.username}@${server.host}:${server.port}）。`
-    : "连接服务器后，我会自动带入主机上下文。";
-  return `你好，我是 Wali AI · ${agent.name}。${context}\n\n${role}`;
+    ? `当前上下文：**${server.name}**（${server.username}@${server.host}:${server.port}），我已具备在该终端执行命令的能力。`
+    : "连接服务器并打开终端后，我会在执行命令时自动带入该主机上下文。";
+  return `你好，我是 ${agent.name}。${context}\n\n${role}`;
 }
 
-export function createConversation(agentId: AgentId, server?: ServerConfig): Conversation {
+export function createConversation(
+  agentId: AgentId,
+  server?: ServerConfig,
+  agentInfo?: AgentInfo,
+): Conversation {
   const now = Date.now();
+  const agent = agentInfo ?? getAgent(agentId);
   const greeting: ChatMessage = {
     id: uid("msg"),
     role: "assistant",
     agent: agentId,
     createdAt: now,
-    content: greetingContent(agentId, server),
+    content: greetingContent(agent, server),
   };
   return {
     id: uid("conv"),
@@ -80,7 +79,7 @@ export function createConversation(agentId: AgentId, server?: ServerConfig): Con
 export function createSeedConversation(server?: ServerConfig): Conversation {
   const now = Date.now();
   const agent: AgentId = "ops";
-  const intro = greetingContent(agent, server);
+  const intro = greetingContent(getAgent(agent), server);
   const messages: ChatMessage[] = [
     {
       id: uid("msg"),
